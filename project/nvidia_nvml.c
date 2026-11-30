@@ -28,6 +28,17 @@ typedef struct {
   unsigned int memory;
 } nvmlUtilization_t;
 
+typedef enum {
+  NVML_CLOCK_GRAPHICS = 0,
+  NVML_CLOCK_SM = 1,
+  NVML_CLOCK_MEM = 2,
+  NVML_CLOCK_VIDEO = 3,
+} nvmlClockType_t;
+
+typedef enum {
+  NVML_TEMPERATURE_GPU = 0,
+} nvmlTemperatureSensors_t;
+
 static nvmlReturn_t (*nvmlInit)(void);
 
 static nvmlReturn_t (*nvmlShutdown)(void);
@@ -39,6 +50,17 @@ static nvmlReturn_t (*nvmlDeviceGetHandleByIndex)(unsigned index, nvmlDevice_t *
 static const char *(*nvmlErrorString)(nvmlReturn_t result);
 
 static nvmlReturn_t (*nvmlDeviceGetUtilizationRates)(nvmlDevice_t device, nvmlUtilization_t *utilization);
+
+static nvmlReturn_t (*nvmlDeviceGetClockInfo)(nvmlDevice_t device, nvmlClockType_t type, unsigned int *clock);
+
+static nvmlReturn_t (*nvmlDeviceGetMaxClockInfo)(nvmlDevice_t device, nvmlClockType_t type, unsigned int *clock);
+
+static nvmlReturn_t (*nvmlDeviceGetTemperature)(nvmlDevice_t device, nvmlTemperatureSensors_t sensorType,
+                                                unsigned int *temp);
+
+static nvmlReturn_t (*nvmlDeviceGetPowerUsage)(nvmlDevice_t device, unsigned int *power);
+
+static nvmlReturn_t (*nvmlDeviceGetEnforcedPowerLimit)(nvmlDevice_t device, unsigned int *limit);
 
 static void *libnvidia_ml_handle;
 
@@ -92,6 +114,26 @@ static bool nvidia_nvml_init_with_lib(const char *libname) {
 
   nvmlDeviceGetUtilizationRates = dlsym(libnvidia_ml_handle, "nvmlDeviceGetUtilizationRates");
   if (!nvmlDeviceGetUtilizationRates)
+    goto init_error_clean_exit;
+
+  nvmlDeviceGetClockInfo = dlsym(libnvidia_ml_handle, "nvmlDeviceGetClockInfo");
+  if (!nvmlDeviceGetClockInfo)
+    goto init_error_clean_exit;
+
+  nvmlDeviceGetMaxClockInfo = dlsym(libnvidia_ml_handle, "nvmlDeviceGetMaxClockInfo");
+  if (!nvmlDeviceGetMaxClockInfo)
+    goto init_error_clean_exit;
+
+  nvmlDeviceGetTemperature = dlsym(libnvidia_ml_handle, "nvmlDeviceGetTemperature");
+  if (!nvmlDeviceGetTemperature)
+    goto init_error_clean_exit;
+
+  nvmlDeviceGetPowerUsage = dlsym(libnvidia_ml_handle, "nvmlDeviceGetPowerUsage");
+  if (!nvmlDeviceGetPowerUsage)
+    goto init_error_clean_exit;
+
+  nvmlDeviceGetEnforcedPowerLimit = dlsym(libnvidia_ml_handle, "nvmlDeviceGetEnforcedPowerLimit");
+  if (!nvmlDeviceGetEnforcedPowerLimit)
     goto init_error_clean_exit;
 
   last_nvml_return_status = nvmlInit();
@@ -167,10 +209,37 @@ bool nvidia_nvml_refresh_dynamic_info(struct gpuinfo_dynamic_info *dynamic_info)
 
   RESET_ALL(dynamic_info->valid);
 
+  unsigned sm_clock;
+  last_nvml_return_status = nvmlDeviceGetClockInfo(gpu0_device, NVML_CLOCK_SM, &sm_clock);
+  if (last_nvml_return_status == NVML_SUCCESS) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, sm_clock, sm_clock);
+  }
+
+  unsigned sm_clock_max;
+  last_nvml_return_status = nvmlDeviceGetMaxClockInfo(gpu0_device, NVML_CLOCK_SM, &sm_clock_max);
+  if (last_nvml_return_status == NVML_SUCCESS) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, sm_clock_max, sm_clock_max);
+  }
+
   nvmlUtilization_t utilization_percentages;
   last_nvml_return_status = nvmlDeviceGetUtilizationRates(gpu0_device, &utilization_percentages);
   if (last_nvml_return_status == NVML_SUCCESS) {
     SET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate, utilization_percentages.gpu);
+  }
+
+  last_nvml_return_status = nvmlDeviceGetTemperature(gpu0_device, NVML_TEMPERATURE_GPU, &dynamic_info->gpu_temp);
+  if (last_nvml_return_status == NVML_SUCCESS) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_temp, dynamic_info->gpu_temp);
+  }
+
+  last_nvml_return_status = nvmlDeviceGetPowerUsage(gpu0_device, &dynamic_info->power_draw);
+  if (last_nvml_return_status == NVML_SUCCESS) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, power_draw, dynamic_info->power_draw);
+  }
+
+  last_nvml_return_status = nvmlDeviceGetEnforcedPowerLimit(gpu0_device, &dynamic_info->power_draw_max);
+  if (last_nvml_return_status == NVML_SUCCESS) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, power_draw_max, dynamic_info->power_draw_max);
   }
 
   return true;

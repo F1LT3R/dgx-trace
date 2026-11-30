@@ -1,5 +1,5 @@
-#ifndef SVTOP_SPARKLINE_H__
-#define SVTOP_SPARKLINE_H__
+#ifndef DGXTRACE_SPARKLINE_H__
+#define DGXTRACE_SPARKLINE_H__
 
 #include <stdint.h>
 
@@ -37,4 +37,4 @@ static inline const unsigned char *sparkline_glyph(unsigned util) {
   return sparkline_ramp[sparkline_util_ramp_index(util)];
 }
 
-#endif // SVTOP_SPARKLINE_H__
+#endif // DGXTRACE_SPARKLINE_H__

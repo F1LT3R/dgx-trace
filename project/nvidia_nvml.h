@@ -1,5 +1,5 @@
-#ifndef SVTOP_NVIDIA_NVML_H__
-#define SVTOP_NVIDIA_NVML_H__
+#ifndef DGXTRACE_NVIDIA_NVML_H__
+#define DGXTRACE_NVIDIA_NVML_H__
 
 #include <limits.h>
 #include <stdbool.h>
@@ -27,11 +27,21 @@
 
 enum gpuinfo_dynamic_info_valid {
   gpuinfo_gpu_util_rate_valid = 0,
+  gpuinfo_gpu_temp_valid,
+  gpuinfo_sm_clock_valid,
+  gpuinfo_sm_clock_max_valid,
+  gpuinfo_power_draw_valid,
+  gpuinfo_power_draw_max_valid,
   gpuinfo_dynamic_info_count,
 };
 
 struct gpuinfo_dynamic_info {
   unsigned gpu_util_rate;
+  unsigned gpu_temp;
+  unsigned sm_clock;
+  unsigned sm_clock_max;
+  unsigned power_draw;
+  unsigned power_draw_max;
   unsigned char valid[(gpuinfo_dynamic_info_count + CHAR_BIT - 1) / CHAR_BIT];
 };
 
@@ -43,4 +53,4 @@ const char *nvidia_nvml_last_error_string(void);
 
 bool nvidia_nvml_refresh_dynamic_info(struct gpuinfo_dynamic_info *dynamic_info);
 
-#endif // SVTOP_NVIDIA_NVML_H__
+#endif // DGXTRACE_NVIDIA_NVML_H__

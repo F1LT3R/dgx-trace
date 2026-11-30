@@ -5,16 +5,16 @@ LDFLAGS += -ldl
 
 UNAME_S := $(shell uname -s)
 
-all: svtop svtopTests svtopE2E libnvidia-ml.so.1
+all: dgxtrace dgxtraceTests dgxtraceE2E libnvidia-ml.so.1
 
-svtop: svtop.c nvidia_nvml.c interface_ring_buffer.c
-	$(CC) $(CFLAGS) -o $@ svtop.c nvidia_nvml.c interface_ring_buffer.c $(LDFLAGS)
+dgxtrace: dgxtrace.c nvidia_nvml.c interface_ring_buffer.c
+	$(CC) $(CFLAGS) -o $@ dgxtrace.c nvidia_nvml.c interface_ring_buffer.c $(LDFLAGS)
 
-svtopTests: tests/svtopTests.c interface_ring_buffer.c
-	$(CC) $(CFLAGS) -o $@ tests/svtopTests.c interface_ring_buffer.c $(LDFLAGS)
+dgxtraceTests: tests/dgxtraceTests.c interface_ring_buffer.c
+	$(CC) $(CFLAGS) -o $@ tests/dgxtraceTests.c interface_ring_buffer.c $(LDFLAGS)
 
-svtopE2E: tests/svtopE2E.c
-	$(CC) $(CFLAGS) -o $@ tests/svtopE2E.c
+dgxtraceE2E: tests/dgxtraceE2E.c
+	$(CC) $(CFLAGS) -o $@ tests/dgxtraceE2E.c
 
 ifeq ($(UNAME_S),Darwin)
 libnvidia-ml.so.1: tests/fake_nvml.c
@@ -25,10 +25,10 @@ libnvidia-ml.so.1: tests/fake_nvml.c
 endif
 
 test: all
-	./svtopTests
-	./svtopE2E ./svtop .
+	./dgxtraceTests
+	./dgxtraceE2E ./dgxtrace .
 
 clean:
-	rm -f svtop svtopTests svtopE2E libnvidia-ml.so.1
+	rm -f dgxtrace dgxtraceTests dgxtraceE2E libnvidia-ml.so.1
 
 .PHONY: all test clean

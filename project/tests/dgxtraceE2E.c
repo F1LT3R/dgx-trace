@@ -1,0 +1,492 @@
+#include "../sparkline.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define FRAME_COLS 80
+#define PLAIN_LINE_BYTES (3 * FRAME_COLS)
+#define MAX_LINES 64
+
+static const unsigned char valid_glyphs[8][3] = {
+    {0xE2, 0x94, 0x81},
+    {0xE2, 0x94, 0x82},
+    {0xE2, 0x94, 0x83},
+    {0xE2, 0x94, 0x84},
+    {0xE2, 0x94, 0x85},
+    {0xE2, 0x94, 0x86},
+    {0xE2, 0x94, 0x87},
+    {0xE2, 0x96, 0x88},
+};
+
+static bool glyph_is_valid(const unsigned char *bytes) {
+  for (int i = 0; i < 8; ++i)
+    if (memcmp(bytes, valid_glyphs[i], 3) == 0)
+      return true;
+  return false;
+}
+
+static const unsigned char *ramp_glyph(unsigned pct) {
+  return sparkline_glyph(pct);
+}
+
+static unsigned fake_utilization(unsigned tick) {
+  return (tick * 37u + 11u) % 101u;
+}
+
+static unsigned fake_temperature(unsigned tick) {
+  return 60u + (tick * 7u) % 20u;
+}
+
+static unsigned fake_sm_clock(unsigned tick) {
+  return 1500u + (tick * 111u) % 1000u;
+}
+
+static unsigned fake_power_mw(unsigned tick) {
+  return 20000u + (tick * 1371u) % 30000u;
+}
+
+struct line_split {
+  unsigned offset[MAX_LINES];
+  unsigned length[MAX_LINES];
+  unsigned count;
+};
+
+static void split_lines(const unsigned char *buf, size_t total, struct line_split *split) {
+  split->count = 0;
+  size_t pos = 0;
+  while (pos < total && split->count < MAX_LINES) {
+    size_t end = pos;
+    while (end < total && buf[end] != '\n')
+      end++;
+    split->offset[split->count] = (unsigned)pos;
+    split->length[split->count] = (unsigned)(end - pos);
+    split->count++;
+    if (end == total)
+      break;
+    pos = end + 1;
+  }
+}
+
+static pid_t spawn_dgxtrace(const char *dgxtrace_bin, const char *fake_lib_dir, const char *workdir,
+                            const char *const *extra_env, const char *const *argv,
+                            int *out_pipe, int *err_pipe) {
+  int out[2];
+  int err[2];
+  if (pipe(out) != 0 || pipe(err) != 0) {
+    perror("pipe");
+    exit(EXIT_FAILURE);
+  }
+  pid_t child = fork();
+  if (child < 0) {
+    perror("fork");
+    exit(EXIT_FAILURE);
+  }
+  if (child == 0) {
+    setenv("LD_LIBRARY_PATH", fake_lib_dir, 1);
+    setenv("DYLD_LIBRARY_PATH", fake_lib_dir, 1);
+    for (int i = 0; extra_env[i] != NULL; ++i)
+      putenv((char *)extra_env[i]);
+    if (workdir && chdir(workdir) != 0)
+      _exit(EXIT_FAILURE);
+    dup2(out[1], STDOUT_FILENO);
+    dup2(err[1], STDERR_FILENO);
+    close(out[0]);
+    close(out[1]);
+    close(err[0]);
+    close(err[1]);
+    execl(dgxtrace_bin, dgxtrace_bin,
+          argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], (char *)NULL);
+    perror("execl");
+    _exit(EXIT_FAILURE);
+  }
+  close(out[1]);
+  close(err[1]);
+  *out_pipe = out[0];
+  *err_pipe = err[0];
+  return child;
+}
+
+static time_t now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static size_t read_until(int fd, unsigned char *buf, size_t buf_size, time_t deadline_ms, time_t first_byte_ms,
+                          time_t window_ms) {
+  size_t total = 0;
+  while (total < buf_size) {
+    if (total > 0 && first_byte_ms != 0 && now_ms() - first_byte_ms > window_ms)
+      break;
+    if (total == 0 && now_ms() > deadline_ms)
+      break;
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int rc = poll(&pfd, 1, 100);
+    if (rc < 0) {
+      if (errno == EINTR)
+        continue;
+      perror("poll");
+      break;
+    }
+    if (rc == 0)
+      continue;
+    ssize_t n = read(fd, buf + total, buf_size - total);
+    if (n <= 0)
+      break;
+    if (total == 0)
+      first_byte_ms = now_ms();
+    total += (size_t)n;
+  }
+  return total;
+}
+
+static bool check_plain_line(const unsigned char *line, size_t len, unsigned metric, unsigned frame) {
+  if (len != PLAIN_LINE_BYTES) {
+    fprintf(stderr, "plain line %u frame %u: bad length %zu\n", metric, frame, len);
+    return false;
+  }
+  for (unsigned col = 0; col < FRAME_COLS; ++col)
+    if (!glyph_is_valid(line + 3 * (size_t)col)) {
+      fprintf(stderr, "plain line %u frame %u col %u: invalid glyph\n", metric, frame, col);
+      return false;
+    }
+  unsigned pct;
+  switch (metric) {
+  case 0:
+    pct = fake_utilization(frame);
+    break;
+  case 1:
+    pct = fake_temperature(frame);
+    break;
+  case 2:
+    pct = fake_sm_clock(frame) * 100 / 2600;
+    break;
+  case 3:
+    pct = fake_power_mw(frame) / 500;
+    break;
+  default:
+    return false;
+  }
+  const unsigned char *newest = line + 3 * (size_t)(FRAME_COLS - 1);
+  if (memcmp(newest, ramp_glyph(pct), 3) != 0) {
+    fprintf(stderr, "plain line %u frame %u: newest glyph mismatch (pct %u)\n", metric, frame, pct);
+    return false;
+  }
+  unsigned oldest_age = frame > FRAME_COLS - 1 ? frame - (FRAME_COLS - 1) : 0;
+  unsigned oldest_pct;
+  switch (metric) {
+  case 0:
+    oldest_pct = fake_utilization(oldest_age);
+    break;
+  case 1:
+    oldest_pct = fake_temperature(oldest_age);
+    break;
+  case 2:
+    oldest_pct = fake_sm_clock(oldest_age) * 100 / 2600;
+    break;
+  default:
+    oldest_pct = fake_power_mw(oldest_age) / 500;
+    break;
+  }
+  if (memcmp(line, ramp_glyph(oldest_pct), 3) != 0) {
+    fprintf(stderr, "plain line %u frame %u: oldest glyph mismatch (pct %u)\n", metric, frame, oldest_pct);
+    return false;
+  }
+  return true;
+}
+
+static bool test_plain_frames(const char *dgxtrace_bin, const char *fake_lib_dir) {
+  int out_pipe;
+  int err_pipe;
+  const char *argv[] = {"util", "-d", "5", NULL, NULL, NULL, NULL};
+  pid_t child = spawn_dgxtrace(dgxtrace_bin, fake_lib_dir, NULL, (const char *const[]){NULL}, argv,
+                               &out_pipe, &err_pipe);
+  unsigned char buf[65536];
+  size_t total = read_until(out_pipe, buf, sizeof(buf), now_ms() + 5000, 0, 1300);
+  kill(child, SIGINT);
+  int status = 0;
+  waitpid(child, &status, 0);
+  close(out_pipe);
+  close(err_pipe);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "plain run: dgxtrace did not exit 0 on SIGINT (status %d)\n", status);
+    return false;
+  }
+  struct line_split split;
+  split_lines(buf, total, &split);
+  if (split.count < 2) {
+    fprintf(stderr, "plain run: too few lines: %u\n", split.count);
+    return false;
+  }
+  for (unsigned l = 0; l < split.count; ++l)
+    if (!check_plain_line(buf + split.offset[l], split.length[l], 0, l))
+      return false;
+  return true;
+}
+
+static bool check_label_line(const unsigned char *line, size_t len, unsigned metric, unsigned frame) {
+  const char *prelude = metric == 0 ? "util  " : "temp  ";
+  unsigned spark_cols = metric == 0 ? 69 : 68;
+  if (len < 6 + 3 * (size_t)spark_cols + 2) {
+    fprintf(stderr, "label line %u frame %u: too short (%zu)\n", metric, frame, len);
+    return false;
+  }
+  if (memcmp(line, prelude, 6) != 0) {
+    fprintf(stderr, "label line %u frame %u: bad prelude\n", metric, frame);
+    return false;
+  }
+  const unsigned char *glyphs = line + 6;
+  for (unsigned col = 0; col < spark_cols; ++col)
+    if (!glyph_is_valid(glyphs + 3 * (size_t)col)) {
+      fprintf(stderr, "label line %u frame %u col %u: invalid glyph\n", metric, frame, col);
+      return false;
+    }
+  size_t after = 6 + 3 * (size_t)spark_cols;
+  if (line[after] != ' ' || line[after + 1] != ' ') {
+    fprintf(stderr, "label line %u frame %u: bad gap\n", metric, frame);
+    return false;
+  }
+  char expected[16];
+  unsigned pct;
+  if (metric == 0) {
+    snprintf(expected, sizeof(expected), "%u%%", fake_utilization(frame));
+    pct = fake_utilization(frame);
+  } else {
+    snprintf(expected, sizeof(expected), "%u°C", fake_temperature(frame));
+    pct = fake_temperature(frame);
+  }
+  if (len != after + 2 + strlen(expected) || memcmp(line + after + 2, expected, strlen(expected)) != 0) {
+    fprintf(stderr, "label line %u frame %u: bad value (want \"%s\")\n", metric, frame, expected);
+    return false;
+  }
+  if (memcmp(glyphs + 3 * (size_t)(spark_cols - 1), ramp_glyph(pct), 3) != 0) {
+    fprintf(stderr, "label line %u frame %u: newest glyph mismatch (pct %u)\n", metric, frame, pct);
+    return false;
+  }
+  return true;
+}
+
+static bool test_label_frames(const char *dgxtrace_bin, const char *fake_lib_dir) {
+  int out_pipe;
+  int err_pipe;
+  const char *argv[] = {"util", "temp", "--labels", "-d", "5", NULL, NULL};
+  pid_t child = spawn_dgxtrace(dgxtrace_bin, fake_lib_dir, NULL, (const char *const[]){NULL}, argv,
+                               &out_pipe, &err_pipe);
+  unsigned char buf[65536];
+  size_t total = read_until(out_pipe, buf, sizeof(buf), now_ms() + 5000, 0, 1300);
+  kill(child, SIGINT);
+  int status = 0;
+  waitpid(child, &status, 0);
+  close(out_pipe);
+  close(err_pipe);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "label run: dgxtrace did not exit 0 on SIGINT (status %d)\n", status);
+    return false;
+  }
+  struct line_split split;
+  split_lines(buf, total, &split);
+  if (split.count < 2) {
+    fprintf(stderr, "label run: too few lines: %u\n", split.count);
+    return false;
+  }
+  for (unsigned l = 0; l < split.count; ++l)
+    if (!check_label_line(buf + split.offset[l], split.length[l], l % 2, l / 2))
+      return false;
+  return true;
+}
+
+static bool test_all_frames(const char *dgxtrace_bin, const char *fake_lib_dir) {
+  int out_pipe;
+  int err_pipe;
+  const char *argv[] = {"--all", "-d", "5", NULL, NULL, NULL, NULL};
+  pid_t child = spawn_dgxtrace(dgxtrace_bin, fake_lib_dir, NULL, (const char *const[]){NULL}, argv,
+                               &out_pipe, &err_pipe);
+  unsigned char buf[65536];
+  size_t total = read_until(out_pipe, buf, sizeof(buf), now_ms() + 5000, 0, 1300);
+  kill(child, SIGINT);
+  int status = 0;
+  waitpid(child, &status, 0);
+  close(out_pipe);
+  close(err_pipe);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "all run: dgxtrace did not exit 0 on SIGINT (status %d)\n", status);
+    return false;
+  }
+  struct line_split split;
+  split_lines(buf, total, &split);
+  if (split.count < 8) {
+    fprintf(stderr, "all run: too few lines: %u\n", split.count);
+    return false;
+  }
+  for (unsigned l = 0; l < split.count; ++l)
+    if (!check_plain_line(buf + split.offset[l], split.length[l], l % 4, l / 4))
+      return false;
+  return true;
+}
+
+static const char *const no_gpu_env[] = {"FAKE_NVML_COUNT=0", NULL};
+static const char *const init_fail_env[] = {"FAKE_NVML_FAIL=1", NULL};
+
+static bool test_no_gpu(const char *dgxtrace_bin, const char *fake_lib_dir) {
+  int out_pipe;
+  int err_pipe;
+  const char *argv[] = {"-d", "5", NULL, NULL, NULL, NULL, NULL};
+  pid_t child = spawn_dgxtrace(dgxtrace_bin, fake_lib_dir, NULL, no_gpu_env, argv, &out_pipe, &err_pipe);
+  unsigned char buf[4096];
+  size_t total = read_until(out_pipe, buf, sizeof(buf), now_ms() + 5000, 0, 5000);
+  int status = 0;
+  kill(child, SIGINT);
+  waitpid(child, &status, 0);
+  close(out_pipe);
+  close(err_pipe);
+  const char expected[] = "No GPU to monitor.\n";
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "no-gpu run: exit status %d\n", status);
+    return false;
+  }
+  if (total != sizeof(expected) - 1 || memcmp(buf, expected, sizeof(expected) - 1) != 0) {
+    fprintf(stderr, "no-gpu run: unexpected output (%zu bytes)\n", total);
+    return false;
+  }
+  return true;
+}
+
+static bool test_init_failure(const char *dgxtrace_bin, const char *fake_lib_dir) {
+  int out_pipe;
+  int err_pipe;
+  const char *argv[] = {"-d", "5", NULL, NULL, NULL, NULL, NULL};
+  pid_t child = spawn_dgxtrace(dgxtrace_bin, fake_lib_dir, NULL, init_fail_env, argv, &out_pipe, &err_pipe);
+  unsigned char buf[4096];
+  size_t total = read_until(err_pipe, buf, sizeof(buf), now_ms() + 5000, 0, 5000);
+  int status = 0;
+  waitpid(child, &status, 0);
+  close(out_pipe);
+  close(err_pipe);
+  const char expected[] = "dgxtrace: Fake NVML error\n";
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 1) {
+    fprintf(stderr, "init-failure run: exit status %d (want 1)\n", status);
+    return false;
+  }
+  if (total != sizeof(expected) - 1 || memcmp(buf, expected, sizeof(expected) - 1) != 0) {
+    fprintf(stderr, "init-failure run: unexpected stderr (%zu bytes)\n", total);
+    return false;
+  }
+  return true;
+}
+
+static bool test_no_nvml_library(const char *dgxtrace_bin, const char *missing_dir) {
+  int out_pipe;
+  int err_pipe;
+  const char *argv[] = {"-d", "5", NULL, NULL, NULL, NULL, NULL};
+  pid_t child = spawn_dgxtrace(dgxtrace_bin, missing_dir, "/", (const char *const[]){NULL}, argv, &out_pipe,
+                               &err_pipe);
+  unsigned char buf[8192];
+  size_t total = read_until(err_pipe, buf, sizeof(buf), now_ms() + 5000, 0, 5000);
+  int status = 0;
+  kill(child, SIGINT);
+  waitpid(child, &status, 0);
+  close(out_pipe);
+  close(err_pipe);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 1) {
+    fprintf(stderr, "no-nvml run: exit status %d (want 1)\n", status);
+    return false;
+  }
+  const char prefix[] = "dgxtrace: ";
+  if (total < sizeof(prefix) - 1 || memcmp(buf, prefix, sizeof(prefix) - 1) != 0) {
+    fprintf(stderr, "no-nvml run: stderr does not start with 'dgxtrace: ' (%zu bytes)", total);
+    for (size_t i = 0; i < total && i < 64; ++i)
+      fprintf(stderr, " %02x", buf[i]);
+    fprintf(stderr, "\n");
+    return false;
+  }
+  return true;
+}
+
+static bool real_nvml_present(const char *fake_lib_dir) {
+  unsetenv("LD_LIBRARY_PATH");
+  unsetenv("DYLD_LIBRARY_PATH");
+  void *handle = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+  if (!handle)
+    handle = dlopen("libnvidia-ml.so", RTLD_LAZY);
+  if (!handle)
+    return false;
+  bool real = true;
+  Dl_info info;
+  void *symbol = dlsym(handle, "nvmlInit");
+  if (!symbol)
+    symbol = dlsym(handle, "nvmlInit_v2");
+  if (symbol && dladdr(symbol, &info) && info.dli_fname) {
+    if (info.dli_fname[0] != '/')
+      real = false;
+    else if (fake_lib_dir && fake_lib_dir[0] != '\0' &&
+             strncmp(info.dli_fname, fake_lib_dir, strlen(fake_lib_dir)) == 0)
+      real = false;
+    else if (fake_lib_dir && strcmp(fake_lib_dir, ".") == 0) {
+      char cwd[PATH_MAX];
+      if (getcwd(cwd, sizeof(cwd)) && strncmp(info.dli_fname, cwd, strlen(cwd)) == 0)
+        real = false;
+    }
+  }
+  dlclose(handle);
+  return real;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s <dgxtrace binary> [fake nvml dir]\n", argv[0]);
+    return EXIT_FAILURE;
+  }
+  const char *dgxtrace_bin = argv[1];
+  char dgxtrace_abs[PATH_MAX];
+  if (!realpath(dgxtrace_bin, dgxtrace_abs)) {
+    fprintf(stderr, "cannot resolve %s: %s\n", dgxtrace_bin, strerror(errno));
+    return EXIT_FAILURE;
+  }
+  dgxtrace_bin = dgxtrace_abs;
+  const char *fake_lib_dir = argc > 2 ? argv[2] : ".";
+  bool ok = true;
+  if (test_plain_frames(dgxtrace_bin, fake_lib_dir))
+    printf("test_plain_frames: ok\n");
+  else
+    ok = false;
+  if (test_label_frames(dgxtrace_bin, fake_lib_dir))
+    printf("test_label_frames: ok\n");
+  else
+    ok = false;
+  if (test_all_frames(dgxtrace_bin, fake_lib_dir))
+    printf("test_all_frames: ok\n");
+  else
+    ok = false;
+  if (test_no_gpu(dgxtrace_bin, fake_lib_dir))
+    printf("test_no_gpu: ok\n");
+  else
+    ok = false;
+  if (test_init_failure(dgxtrace_bin, fake_lib_dir))
+    printf("test_init_failure: ok\n");
+  else
+    ok = false;
+  if (real_nvml_present(fake_lib_dir))
+    printf("test_no_nvml_library: skipped (real NVML present)\n");
+  else if (test_no_nvml_library(dgxtrace_bin, ".tmp-no-such-dir"))
+    printf("test_no_nvml_library: ok\n");
+  else
+    ok = false;
+  if (!ok) {
+    fprintf(stderr, "dgxtraceE2E: FAIL\n");
+    return EXIT_FAILURE;
+  }
+  printf("dgxtraceE2E: all ok\n");
+  return EXIT_SUCCESS;
+}

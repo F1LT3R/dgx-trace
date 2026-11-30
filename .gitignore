@@ -1,8 +1,8 @@
 nvtop/
 .tmp/
-svtop
-svtopTests
-svtopE2E
+dgxtrace
+dgxtraceTests
+dgxtraceE2E
 libnvidia-ml.so.1
 .pi/
 .prompts/
