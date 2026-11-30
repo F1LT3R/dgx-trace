@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+
 #include "../sparkline.h"
 
 #include <dlfcn.h>
