@@ -139,7 +139,7 @@ static bool test_ramp_mapping(void) {
   CHECK(sparkline_util_ramp_index(99) == 7);
   CHECK(sparkline_util_ramp_index(100) == 7);
   CHECK(sparkline_util_ramp_index(150) == 7);
-  CHECK(memcmp(sparkline_ramp[0], (const unsigned char[]){0xE2, 0x94, 0x81}, 3) == 0);
+  CHECK(memcmp(sparkline_ramp[0], (const unsigned char[]){0xE2, 0x96, 0x81}, 3) == 0);
   CHECK(memcmp(sparkline_ramp[7], (const unsigned char[]){0xE2, 0x96, 0x88}, 3) == 0);
   return true;
 }
