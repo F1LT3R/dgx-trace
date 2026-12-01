@@ -2,6 +2,7 @@
 
 #include "../sparkline.h"
 #include "../plot.h"
+#include "../dash.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -54,6 +55,10 @@ static unsigned fake_temperature(unsigned tick) {
 
 static unsigned fake_sm_clock(unsigned tick) {
   return 1500u + (tick * 111u) % 1000u;
+}
+
+static unsigned fake_graphics_clock(unsigned tick) {
+  return 2000u + (tick * 7u) % 400u;
 }
 
 static unsigned fake_power_mw(unsigned tick) {
@@ -289,6 +294,10 @@ static bool check_label_line(const unsigned char *line, size_t len, unsigned met
   return true;
 }
 
+static bool check_sep(const unsigned char *line, size_t pos, const char *sep) {
+  return memcmp(line + pos, sep, strlen(sep)) == 0;
+}
+
 static bool test_label_frames(const char *dgxtrace_bin, const char *fake_lib_dir) {
   int out_pipe;
   int err_pipe;
@@ -349,6 +358,145 @@ static bool test_all_frames(const char *dgxtrace_bin, const char *fake_lib_dir) 
 
 static const char *const no_gpu_env[] = {"FAKE_NVML_COUNT=0", NULL};
 static const char *const init_fail_env[] = {"FAKE_NVML_FAIL=1", NULL};
+
+static bool test_dash_frames(const char *dgxtrace_bin, const char *fake_lib_dir) {
+  int out_pipe;
+  int err_pipe;
+  const char *argv[] = {"--dash", "-d", "5", NULL, NULL, NULL, NULL};
+  pid_t child = spawn_dgxtrace(dgxtrace_bin, fake_lib_dir, NULL, (const char *const[]){NULL}, argv,
+                               &out_pipe, &err_pipe);
+  unsigned char buf[65536];
+  size_t total = read_until(out_pipe, buf, sizeof(buf), now_ms() + 5000, 0, 1300);
+  kill(child, SIGINT);
+  int status = 0;
+  waitpid(child, &status, 0);
+  close(out_pipe);
+  close(err_pipe);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "dash run: dgxtrace did not exit 0 on SIGINT (status %d)\n", status);
+    return false;
+  }
+  struct line_split split;
+  split_lines(buf, total, &split);
+  if (split.count < 6) {
+    fprintf(stderr, "dash run: too few lines: %u\n", split.count);
+    return false;
+  }
+
+  char hostname[256];
+  if (gethostname(hostname, sizeof(hostname)) != 0)
+    snprintf(hostname, sizeof(hostname), "unknown");
+
+  for (unsigned l = 0; l < split.count; ++l) {
+    unsigned frame = l / 3;
+    unsigned row = l % 3;
+    const unsigned char *line = buf + split.offset[l];
+    size_t len = split.length[l];
+    if (row == 0) {
+      char temp[8], clock[16], mem[16];
+      snprintf(temp, sizeof(temp), "%u\xC2\xB0" "C", fake_temperature(frame));
+      unsigned clock_value = fake_graphics_clock(frame) > fake_sm_clock(frame) ? fake_graphics_clock(frame) : fake_sm_clock(frame);
+      snprintf(clock, sizeof(clock), "%u MHz", clock_value);
+      snprintf(mem, sizeof(mem), "%llu Gb", (unsigned long long)dash_gib_round(107374182400ULL));
+      size_t fixed = strlen(hostname) + 3 + strlen(temp) + 3 + strlen(clock) + 3 + 1 + strlen(mem);
+      if (len < fixed + 3 || (len - fixed) % 3 != 0) {
+        fprintf(stderr, "dash header frame %u: bad length %zu (fixed %zu)\n", frame, len, fixed);
+        return false;
+      }
+      unsigned bar_width = (unsigned)((len - fixed) / 3);
+      size_t pos = 0;
+      if (memcmp(line + pos, hostname, strlen(hostname)) != 0) {
+        fprintf(stderr, "dash header frame %u: bad hostname\n", frame);
+        return false;
+      }
+      pos += strlen(hostname);
+      if (!check_sep(line, pos, " | ")) {
+        fprintf(stderr, "dash header frame %u: bad sep 1\n", frame);
+        return false;
+      }
+      pos += 3;
+      if (memcmp(line + pos, temp, strlen(temp)) != 0 || !check_sep(line, pos + strlen(temp), " | ")) {
+        fprintf(stderr, "dash header frame %u: bad temp\n", frame);
+        return false;
+      }
+      pos += strlen(temp) + 3;
+      if (memcmp(line + pos, clock, strlen(clock)) != 0 ||
+          !check_sep(line, pos + strlen(clock), " | ")) {
+        fprintf(stderr, "dash header frame %u: bad clock\n", frame);
+        return false;
+      }
+      pos += strlen(clock) + 3;
+      unsigned filled_seen = 0;
+      for (unsigned i = 0; i < bar_width; ++i) {
+        const unsigned char *cell = line + pos + 3 * (size_t)i;
+        if (memcmp(cell, dash_bar_filled, 3) == 0)
+          filled_seen++;
+        else if (memcmp(cell, dash_bar_empty, 3) != 0) {
+          fprintf(stderr, "dash header frame %u: bad bar cell %u\n", frame, i);
+          return false;
+        }
+      }
+      unsigned filled_expected = dash_mem_bar_fill(107374182400ULL, 53687091200ULL, bar_width);
+      if (filled_seen != filled_expected) {
+        fprintf(stderr, "dash header frame %u: bar fill %u, want %u\n", frame, filled_seen,
+                filled_expected);
+        return false;
+      }
+      pos += 3 * (size_t)bar_width;
+      if (line[pos] != ' ' || memcmp(line + pos + 1, mem, strlen(mem)) != 0 ||
+          pos + 1 + strlen(mem) != len) {
+        fprintf(stderr, "dash header frame %u: bad mem tail\n", frame);
+        return false;
+      }
+    } else {
+      const char *prelude = row == 1 ? "util " : "pwr  ";
+      if (len < 5 + 3 + 1 + 3) {
+        fprintf(stderr, "dash line %u frame %u: too short\n", row, frame);
+        return false;
+      }
+      if (memcmp(line, prelude, 5) != 0) {
+        fprintf(stderr, "dash line %u frame %u: bad prelude\n", row, frame);
+        return false;
+      }
+      unsigned value_len;
+      unsigned pct;
+      char expected[16];
+      if (row == 1) {
+        pct = fake_merged_utilization(frame);
+        snprintf(expected, sizeof(expected), "%u%%", pct);
+        value_len = (unsigned)strlen(expected);
+      } else {
+        unsigned mw = fake_power_mw(frame);
+        snprintf(expected, sizeof(expected), "%uW", mw / 1000);
+        pct = mw / 500;
+        value_len = (unsigned)strlen(expected);
+      }
+      size_t tail = 1 + value_len;
+      if (len < 5 + 3 + tail || (len - 5 - tail) % 3 != 0) {
+        fprintf(stderr, "dash line %u frame %u: bad length %zu\n", row, frame, len);
+        return false;
+      }
+      if (line[len - tail] != ' ' || memcmp(line + len - tail + 1, expected, value_len) != 0) {
+        fprintf(stderr, "dash line %u frame %u: bad value (want \"%s\")\n", row, frame, expected);
+        return false;
+      }
+      unsigned spark_cols = (unsigned)((len - 5 - tail) / 3);
+      for (unsigned col = 0; col < spark_cols; ++col) {
+        const unsigned char *glyph = line + 5 + 3 * (size_t)col;
+        if (!glyph_is_valid(glyph)) {
+          fprintf(stderr, "dash line %u frame %u col %u: invalid glyph\n", row, frame, col);
+          return false;
+        }
+      }
+      const unsigned char *newest = line + 5 + 3 * (size_t)(spark_cols - 1);
+      if (memcmp(newest, ramp_glyph(pct), 3) != 0) {
+        fprintf(stderr, "dash line %u frame %u: newest glyph mismatch (pct %u)\n", row, frame, pct);
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 static bool test_no_gpu(const char *dgxtrace_bin, const char *fake_lib_dir) {
   int out_pipe;
@@ -478,6 +626,10 @@ int main(int argc, char **argv) {
     ok = false;
   if (test_all_frames(dgxtrace_bin, fake_lib_dir))
     printf("test_all_frames: ok\n");
+  else
+    ok = false;
+  if (test_dash_frames(dgxtrace_bin, fake_lib_dir))
+    printf("test_dash_frames: ok\n");
   else
     ok = false;
   if (test_no_gpu(dgxtrace_bin, fake_lib_dir))

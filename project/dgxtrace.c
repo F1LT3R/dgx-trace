@@ -1,3 +1,5 @@
+#include "dash.h"
+#include "heat.h"
 #include "interface_ring_buffer.h"
 #include "metrics.h"
 #include "nvidia_nvml.h"
@@ -41,6 +43,9 @@ static const char helpstring[] = "Available options:\n"
                                  "  util|temp|clock|power   : Metrics to trace (default: all)\n"
                                  "  -a --all                : Trace all metrics\n"
                                  "  -L --labels             : Show label and value text\n"
+                                 "  -D --dash               : Dashboard view (header + util + pwr)\n"
+                                 "  -b --bar                : Sparklines with the vertical-bar glyph ramp\n"
+                                 "  -C --color              : Cool-to-hot color ramp on sparklines, temp and memory bar\n"
                                  "  -d --delay              : Select the refresh rate (1 == 0.1s)\n"
                                  "  -v --version            : Print the version and exit\n"
                                  "  -h --help               : Print help and exit\n";
@@ -51,13 +56,18 @@ static const struct option long_opts[] = {
     {.name = "all", .has_arg = no_argument, .flag = NULL, .val = 'a'},
     {.name = "labels", .has_arg = no_argument, .flag = NULL, .val = 'L'},
     {.name = "label", .has_arg = no_argument, .flag = NULL, .val = 'L'},
+    {.name = "dash", .has_arg = no_argument, .flag = NULL, .val = 'D'},
+    {.name = "bar", .has_arg = no_argument, .flag = NULL, .val = 'b'},
+    {.name = "color", .has_arg = no_argument, .flag = NULL, .val = 'C'},
     {.name = "delay", .has_arg = required_argument, .flag = NULL, .val = 'd'},
     {.name = "version", .has_arg = no_argument, .flag = NULL, .val = 'v'},
     {.name = "help", .has_arg = no_argument, .flag = NULL, .val = 'h'},
     {0, 0, 0, 0},
 };
 
-static const char opts[] = "aLhd:v";
+static const char opts[] = "aLDbChd:v";
+
+static const size_t line_stride_factor = 24;
 
 static unsigned terminal_width(void) {
   struct winsize ws;
@@ -78,6 +88,114 @@ static void fail_exit(const char *message, int status) {
   exit(status);
 }
 
+static void append_text(char *line, size_t *pos, const char *text) {
+  size_t len = strlen(text);
+  memcpy(line + *pos, text, len);
+  *pos += len;
+}
+
+static void append_colored_text(char *line, size_t *pos, const char *text, bool color, int *cur_color,
+                                unsigned heat_pct) {
+  int index = (int)heat_color_index(heat_pct);
+  if (color && *cur_color != index) {
+    append_text(line, pos, heat_color_codes[index]);
+    *cur_color = index;
+  }
+  append_text(line, pos, text);
+}
+
+static void append_glyph(char *line, size_t *pos, const unsigned char *glyph, bool color, int *cur_color,
+                         unsigned heat_pct) {
+  int index = (int)heat_color_index(heat_pct);
+  if (color && *cur_color != index) {
+    append_text(line, pos, heat_color_codes[index]);
+    *cur_color = index;
+  }
+  memcpy(line + *pos, glyph, 3);
+  *pos += 3;
+}
+
+static void finish_line(char *line, size_t *pos, bool color, int *cur_color) {
+  if (color && *cur_color != -1) {
+    append_text(line, pos, heat_color_reset);
+    *cur_color = -1;
+  }
+}
+
+static size_t write_sparkline(char *line, size_t pos, const unsigned *samples, unsigned count,
+                              bool bar_mode, bool color, int *cur_color) {
+  for (unsigned col = 0; col < count; ++col) {
+    unsigned pct = samples[col];
+    const unsigned char *glyph = sparkline_glyph_mode(bar_mode, plot_level_index(pct));
+    append_glyph(line, &pos, glyph, color, cur_color, pct);
+  }
+  return pos;
+}
+
+static size_t write_dash_header(char *line, size_t pos, unsigned width, const char *hostname,
+                                const struct gpuinfo_dynamic_info *info, bool color, int *cur_color) {
+  char temp[8];
+  char clock[16];
+  char mem[16];
+  unsigned temp_value = 0;
+  if (GPUINFO_DYNAMIC_FIELD_VALID(info, gpu_temp)) {
+    temp_value = info->gpu_temp;
+    snprintf(temp, sizeof(temp), "%u°C", info->gpu_temp);
+  } else {
+    snprintf(temp, sizeof(temp), "--");
+  }
+  if (GPUINFO_DYNAMIC_FIELD_VALID(info, gpu_clock_speed))
+    snprintf(clock, sizeof(clock), "%u MHz", info->gpu_clock_speed);
+  else
+    snprintf(clock, sizeof(clock), "--");
+  if (GPUINFO_DYNAMIC_FIELD_VALID(info, total_memory) && info->total_memory > 0)
+    snprintf(mem, sizeof(mem), "%llu Gb", (unsigned long long)dash_gib_round(info->total_memory));
+  else
+    snprintf(mem, sizeof(mem), "--");
+
+  size_t fixed = dgxtrace_utf8_column_count(hostname) + 3 + dgxtrace_utf8_column_count(temp) +
+                 3 + dgxtrace_utf8_column_count(clock) + 3 + 1 + dgxtrace_utf8_column_count(mem);
+  unsigned bar_width = width > fixed ? (unsigned)(width - fixed) : 1;
+  unsigned filled = dash_mem_bar_fill(info->total_memory, info->used_memory, bar_width);
+
+  append_colored_text(line, &pos, hostname, false, cur_color, 0);
+  append_text(line, &pos, " | ");
+  append_colored_text(line, &pos, temp, color, cur_color, temp_value);
+  append_text(line, &pos, " | ");
+  append_colored_text(line, &pos, clock, false, cur_color, 0);
+  append_text(line, &pos, " | ");
+  for (unsigned i = 0; i < bar_width; ++i) {
+    if (i < filled) {
+      unsigned heat_pct = (unsigned)((unsigned long long)(i + 1) * 100 / bar_width);
+      append_glyph(line, &pos, dash_bar_filled, color, cur_color, heat_pct);
+    } else {
+      if (color && *cur_color != -1) {
+        append_text(line, &pos, heat_color_reset);
+        *cur_color = -1;
+      }
+      memcpy(line + pos, dash_bar_empty, 3);
+      pos += 3;
+    }
+  }
+  append_text(line, &pos, " ");
+  append_text(line, &pos, mem);
+  return pos;
+}
+
+static size_t write_chart_line(char *line, size_t pos, const char *label, unsigned prelude_width,
+                               const unsigned *samples, unsigned spark_cols, const char *value,
+                               unsigned gap_cols, bool bar_mode, bool color, int *cur_color) {
+  size_t label_len = strlen(label);
+  append_text(line, &pos, label);
+  for (size_t c = label_len; c < prelude_width; ++c)
+    line[pos++] = ' ';
+  pos = write_sparkline(line, pos, samples, spark_cols, bar_mode, color, cur_color);
+  for (unsigned g = 0; g < gap_cols; ++g)
+    line[pos++] = ' ';
+  append_text(line, &pos, value);
+  return pos;
+}
+
 int main(int argc, char **argv) {
   (void)setlocale(LC_CTYPE, "");
 
@@ -86,6 +204,9 @@ int main(int argc, char **argv) {
   int update_interval_option;
   bool all_option = false;
   bool labels_option = false;
+  bool dash_option = false;
+  bool bar_option = false;
+  bool color_option = false;
   while (true) {
     int optchar = getopt_long(argc, argv, opts, long_opts, NULL);
     if (optchar == -1)
@@ -96,6 +217,15 @@ int main(int argc, char **argv) {
       break;
     case 'L':
       labels_option = true;
+      break;
+    case 'D':
+      dash_option = true;
+      break;
+    case 'b':
+      bar_option = true;
+      break;
+    case 'C':
+      color_option = true;
       break;
     case 'd': {
       char *endptr = NULL;
@@ -149,7 +279,7 @@ int main(int argc, char **argv) {
   if (all_option) {
     for (unsigned m = 0; m < metric_count; ++m)
       selected[num_selected++] = m;
-  } else {
+  } else if (!dash_option) {
     for (int i = optind; i < argc; ++i) {
       const struct dgxtrace_metric_def *def = dgxtrace_metric_by_name(argv[i]);
       if (!def)
@@ -204,14 +334,24 @@ int main(int argc, char **argv) {
   }
 
   unsigned prelude_width = 0;
-  for (unsigned i = 0; i < num_selected; ++i) {
-    unsigned len = (unsigned)strlen(dgxtrace_metrics[selected[i]].label);
-    if (len > prelude_width)
-      prelude_width = len;
+  if (dash_option) {
+    prelude_width = 5;
+  } else {
+    for (unsigned i = 0; i < num_selected; ++i) {
+      unsigned len = (unsigned)strlen(dgxtrace_metrics[selected[i]].label);
+      if (len > prelude_width)
+        prelude_width = len;
+    }
+    prelude_width += 2;
   }
-  prelude_width += 2;
+
+  char hostname[256] = "unknown";
+  if (gethostname(hostname, sizeof(hostname)) != 0 || hostname[0] == '\0')
+    snprintf(hostname, sizeof(hostname), "unknown");
 
   unsigned width = terminal_width();
+  unsigned num_lines = dash_option ? 3 : num_selected;
+  size_t row_stride = line_stride_factor * (size_t)width;
   interface_ring_buffer ring;
   interface_alloc_ring_buffer(1, metric_count, width, &ring);
 
@@ -227,7 +367,7 @@ int main(int argc, char **argv) {
   if (is_tty)
     fputs("\x1b[?25l\x1b[?7l", stdout);
 
-  char *rows = malloc(3 * (size_t)width * (size_t)num_selected);
+  char *rows = malloc(row_stride * (size_t)num_lines);
   unsigned *samples = malloc((size_t)width * sizeof(*samples));
   if (!rows || !samples) {
     perror("Cannot allocate memory: ");
@@ -249,7 +389,8 @@ int main(int argc, char **argv) {
       unsigned new_width = terminal_width();
       if (new_width != width) {
         width = new_width;
-        char *resized = realloc(rows, 3 * (size_t)width * (size_t)num_selected);
+        size_t new_stride = line_stride_factor * (size_t)width;
+        char *resized = realloc(rows, new_stride * (size_t)num_lines);
         unsigned *resized_samples = realloc(samples, (size_t)width * sizeof(*samples));
         if (!resized || !resized_samples) {
           signal_exit = 1;
@@ -257,6 +398,7 @@ int main(int argc, char **argv) {
         }
         rows = resized;
         samples = resized_samples;
+        row_stride = new_stride;
       }
     }
 
@@ -266,43 +408,55 @@ int main(int argc, char **argv) {
     for (unsigned m = 0; m < metric_count; ++m)
       interface_ring_buffer_push(&ring, 0, m, dgxtrace_metric_percentage(&dynamic_info, m));
 
-    for (unsigned i = 0; i < num_selected; ++i) {
-      unsigned metric = selected[i];
-      char *line = rows + 3 * (size_t)width * (size_t)i;
+    for (unsigned i = 0; i < num_lines; ++i) {
+      char *line = rows + row_stride * (size_t)i;
       size_t line_bytes = 0;
+      int cur_color = -1;
 
-      if (labels_option) {
+      if (dash_option) {
+        switch (i) {
+        case 0:
+          line_bytes = write_dash_header(line, 0, width, hostname, &dynamic_info, color_option,
+                                         &cur_color);
+          break;
+        case 1:
+        case 2: {
+          unsigned metric = i == 1 ? metric_util : metric_power;
+          const struct dgxtrace_metric_def *def = dgxtrace_metrics + metric;
+          unsigned gap = 1;
+          dgxtrace_metric_value(&dynamic_info, metric, value, sizeof(value));
+          unsigned value_cols = dgxtrace_utf8_column_count(value);
+          unsigned line_cols = width;
+          if (line_cols < prelude_width + gap + value_cols)
+            line_cols = prelude_width + gap + value_cols;
+          unsigned spark_cols = line_cols - prelude_width - gap - value_cols;
+          plot_populate_data(&ring, metric, spark_cols, samples);
+          line_bytes = write_chart_line(line, 0, def->label, prelude_width, samples, spark_cols,
+                                        value, gap, bar_option, color_option, &cur_color);
+        } break;
+        default:
+          break;
+        }
+      } else if (labels_option) {
+        unsigned metric = selected[i];
         const struct dgxtrace_metric_def *def = dgxtrace_metrics + metric;
+        unsigned gap = 2;
         dgxtrace_metric_value(&dynamic_info, metric, value, sizeof(value));
         unsigned value_cols = dgxtrace_utf8_column_count(value);
         unsigned line_cols = width;
-        if (line_cols < prelude_width + 2 + value_cols)
-          line_cols = prelude_width + 2 + value_cols;
-        unsigned spark_cols = line_cols - prelude_width - 2 - value_cols;
-        const char *label = def->label;
-        unsigned label_len = (unsigned)strlen(label);
-        memcpy(line + line_bytes, label, label_len);
-        line_bytes += label_len;
-        for (unsigned c = 0; c < prelude_width - label_len; ++c) {
-          line[line_bytes++] = ' ';
-        }
+        if (line_cols < prelude_width + gap + value_cols)
+          line_cols = prelude_width + gap + value_cols;
+        unsigned spark_cols = line_cols - prelude_width - gap - value_cols;
         plot_populate_data(&ring, metric, spark_cols, samples);
-        for (unsigned col = 0; col < spark_cols; ++col) {
-          memcpy(line + line_bytes, sparkline_glyph(plot_level_index(samples[col])), 3);
-          line_bytes += 3;
-        }
-        line[line_bytes++] = ' ';
-        line[line_bytes++] = ' ';
-        unsigned value_len = (unsigned)strlen(value);
-        memcpy(line + line_bytes, value, value_len);
-        line_bytes += value_len;
+        line_bytes = write_chart_line(line, 0, def->label, prelude_width, samples, spark_cols, value,
+                                      gap, bar_option, color_option, &cur_color);
       } else {
+        unsigned metric = selected[i];
         plot_populate_data(&ring, metric, width, samples);
-        for (unsigned col = 0; col < width; ++col) {
-          memcpy(line + 3 * (size_t)col, sparkline_glyph(plot_level_index(samples[col])), 3);
-        }
-        line_bytes = 3 * (size_t)width;
+        line_bytes = write_sparkline(line, 0, samples, width, bar_option, color_option, &cur_color);
       }
+
+      finish_line(line, &line_bytes, color_option, &cur_color);
 
       if (is_tty) {
         char home[16];

@@ -2,6 +2,8 @@
 #include "../metrics.h"
 #include "../plot.h"
 #include "../sparkline.h"
+#include "../heat.h"
+#include "../dash.h"
 #include "../interface_ring_buffer.h"
 
 #include <stdio.h>
@@ -25,6 +27,7 @@ static unsigned fake_sm_max = 2600;
 static nvmlReturn_t fake_power_status = NVML_SUCCESS;
 static unsigned fake_power_mw = 38000;
 static nvmlReturn_t fake_power_max_status = NVML_SUCCESS;
+static unsigned fake_graphics = 2400;
 static unsigned fake_power_max_mw = 200000;
 
 static nvmlReturn_t fake_utilization(nvmlDevice_t device, nvmlUtilization_t *value) {
@@ -46,7 +49,7 @@ static nvmlReturn_t fake_clock(nvmlDevice_t device, nvmlClockType_t type, unsign
   if (type == NVML_CLOCK_SM)
     *clock = fake_sm;
   else
-    *clock = fake_sm_max;
+    *clock = fake_graphics;
   return fake_clock_status;
 }
 
@@ -152,6 +155,7 @@ static void reset_backend_state(void) {
   fake_temp = 74;
   fake_sm = 2340;
   fake_sm_max = 2600;
+  fake_graphics = 2400;
   fake_power_mw = 38000;
   fake_power_max_mw = 200000;
   for (unsigned v = 1; v <= 3; ++v) {
@@ -428,6 +432,76 @@ static bool test_process_merge(void) {
   return true;
 }
 
+static bool test_heat_color_index(void) {
+  CHECK(heat_color_index(0) == heat_color_blue);
+  CHECK(heat_color_index(14) == heat_color_blue);
+  CHECK(heat_color_index(15) == heat_color_bright_cyan);
+  CHECK(heat_color_index(29) == heat_color_bright_cyan);
+  CHECK(heat_color_index(30) == heat_color_cyan);
+  CHECK(heat_color_index(43) == heat_color_cyan);
+  CHECK(heat_color_index(44) == heat_color_bright_magenta);
+  CHECK(heat_color_index(57) == heat_color_bright_magenta);
+  CHECK(heat_color_index(58) == heat_color_magenta);
+  CHECK(heat_color_index(71) == heat_color_magenta);
+  CHECK(heat_color_index(72) == heat_color_red);
+  CHECK(heat_color_index(85) == heat_color_red);
+  CHECK(heat_color_index(86) == heat_color_bright_red);
+  CHECK(heat_color_index(100) == heat_color_bright_red);
+  CHECK(heat_color_index(150) == heat_color_bright_red);
+  return true;
+}
+
+static bool test_bar_ramp(void) {
+  CHECK(memcmp(sparkline_ramp_bar[0], (const unsigned char[]){0xE2, 0x96, 0x8F}, 3) == 0);
+  CHECK(memcmp(sparkline_ramp_bar[1], (const unsigned char[]){0xE2, 0x96, 0x8E}, 3) == 0);
+  CHECK(memcmp(sparkline_ramp_bar[4], (const unsigned char[]){0xE2, 0x96, 0x8B}, 3) == 0);
+  CHECK(memcmp(sparkline_ramp_bar[6], (const unsigned char[]){0xE2, 0x96, 0x89}, 3) == 0);
+  CHECK(memcmp(sparkline_ramp_bar[7], (const unsigned char[]){0xE2, 0x96, 0x88}, 3) == 0);
+  CHECK(memcmp(sparkline_glyph_mode(true, 0), sparkline_ramp_bar[0], 3) == 0);
+  CHECK(memcmp(sparkline_glyph_mode(false, 0), sparkline_ramp[0], 3) == 0);
+  return true;
+}
+
+static bool test_dash_math(void) {
+  CHECK(dash_mem_bar_fill(100, 0, 10) == 0);
+  CHECK(dash_mem_bar_fill(100, 10, 10) == 1);
+  CHECK(dash_mem_bar_fill(100, 50, 10) == 5);
+  CHECK(dash_mem_bar_fill(100, 100, 10) == 10);
+  CHECK(dash_mem_bar_fill(100, 200, 10) == 10);
+  CHECK(dash_mem_bar_fill(0, 50, 10) == 0);
+  CHECK(dash_mem_bar_fill(100, 50, 0) == 0);
+  CHECK(dash_mem_bar_fill(1000, 250, 7) == 2);
+  CHECK(dash_gib_round(107374182400ULL) == 100);
+  CHECK(dash_gib_round(130338278912ULL) == 121);
+  CHECK(dash_gib_round(131072000000ULL) == 122);
+  CHECK(dash_gib_round(0) == 0);
+  return true;
+}
+
+static bool test_gpu_clock_speed(void) {
+  struct gpuinfo_dynamic_info dynamic_info;
+
+  reset_backend_state();
+  inject_fakes();
+  fake_graphics = 2400;
+  fake_sm = 2340;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&dynamic_info, gpu_clock_speed));
+  CHECK(dynamic_info.gpu_clock_speed == 2400);
+
+  last_nvml_return_status = NVML_SUCCESS;
+  fake_sm = 2500;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  CHECK(dynamic_info.gpu_clock_speed == 2500);
+
+  reset_backend_state();
+  inject_fakes();
+  fake_clock_status = NVML_ERROR_NOT_SUPPORTED;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&dynamic_info, gpu_clock_speed));
+  return true;
+}
+
 static bool test_ring_wrap_around(void) {
   interface_ring_buffer ring;
   interface_alloc_ring_buffer(1, 1, 4, &ring);
@@ -497,6 +571,22 @@ int main(void) {
     ok = false;
   if (test_process_merge())
     printf("test_process_merge: ok\n");
+  else
+    ok = false;
+  if (test_heat_color_index())
+    printf("test_heat_color_index: ok\n");
+  else
+    ok = false;
+  if (test_bar_ramp())
+    printf("test_bar_ramp: ok\n");
+  else
+    ok = false;
+  if (test_dash_math())
+    printf("test_dash_math: ok\n");
+  else
+    ok = false;
+  if (test_gpu_clock_speed())
+    printf("test_gpu_clock_speed: ok\n");
   else
     ok = false;
   if (test_ring_wrap_around())

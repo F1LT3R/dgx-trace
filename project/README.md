@@ -65,7 +65,7 @@ dgxtrace is derived from [nvtop](https://github.com/Syllo/nvtop) (commit `a174eb
 
 | nvtop source | dgxtrace file | what it provides |
 |---|---|---|
-| `src/extract_gpuinfo_nvidia.c` | `nvidia_nvml.c` | NVML loading: `dlopen("libnvidia-ml.so.1")` → fallback `libnvidia-ml.so`, `dlsym` of entry points with the v2-suffix fallbacks, `nvmlInit`, device enumeration via `nvmlDeviceGetCount`/`nvmlDeviceGetHandleByIndex`, per-refresh `RESET_ALL` valid-bit reset then the NVML reads — `nvmlDeviceGetClockInfo`/`nvmlDeviceGetMaxClockInfo` (SM domain), `nvmlDeviceGetUtilizationRates`, `nvmlDeviceGetTemperature` (`NVML_TEMPERATURE_GPU`), `nvmlDeviceGetPowerUsage`, `nvmlDeviceGetEnforcedPowerLimit` — each setting its `SET_GPUINFO_DYNAMIC` valid bit, with error reporting via `last_nvml_return_status` + `nvmlErrorString` |
+| `src/extract_gpuinfo_nvidia.c` | `nvidia_nvml.c` | NVML loading: `dlopen("libnvidia-ml.so.1")` → fallback `libnvidia-ml.so`, `dlsym` of entry points with the v2-suffix fallbacks, `nvmlInit`, device enumeration via `nvmlDeviceGetCount`/`nvmlDeviceGetHandleByIndex`, per-refresh `RESET_ALL` valid-bit reset then the NVML reads — `nvmlDeviceGetClockInfo`/`nvmlDeviceGetMaxClockInfo` (SM domain, plus nvtop's max-of-SM-and-graphics `gpu_clock_speed`), `nvmlDeviceGetUtilizationRates`, `nvmlDeviceGetTemperature` (`NVML_TEMPERATURE_GPU`), `nvmlDeviceGetPowerUsage`, `nvmlDeviceGetEnforcedPowerLimit`, `nvmlDeviceGetMemoryInfo` (v2→v1 fallback for the dashboard header) — each setting its `SET_GPUINFO_DYNAMIC` valid bit, with error reporting via `last_nvml_return_status` + `nvmlErrorString` |
 | `include/nvtop/extract_gpuinfo_common.h` | `nvidia_nvml.h` | the `IS_VALID`/`SET_VALID`/`SET_VALUE` valid-bit macros and the `gpuinfo_dynamic_info` field-validity pattern (nvtop's field names: `gpu_util_rate`, `gpu_temp`, `power_draw`, `power_draw_max`), reduced to the fields dgxtrace traces |
 | `include/nvtop/interface_ring_buffer.h` + `src/interface_ring_buffer.c` | `interface_ring_buffer.h` / `interface_ring_buffer.c` | the sample-history ring buffer, pulled verbatim (`push`/`get`/`data_stored`/`empty`), one device × one slot per metric |
 | `src/interface.c` (`save_current_data_to_ring`) | `metrics.h` | the per-metric 0–100 plot scaling (temperature clamped at 100, clock as percent of max clock, power as percent of enforced limit or whole watts without a limit, invalid samples stored as 0) plus the value formatting |
@@ -103,6 +103,8 @@ Produces `./dgxtrace` (plain C, no dependencies beyond libc/dl). Build and test 
 ```
 ./dgxtrace                 # all metrics, sparklines only, 1000 ms polling
 ./dgxtrace util --labels   # one metric with label and value
+./dgxtrace --dash          # dashboard view (header + util + pwr)
+./dgxtrace --dash --bar --color   # dashboard, vertical-bar ramp, cool-to-hot colors
 ./dgxtrace -d 5            # 0.5 s polling (tenths of a second, nvtop semantics)
 ./dgxtrace -d 1000         # capped at 99.9 s
 ./dgxtrace -v              # version
@@ -110,6 +112,32 @@ Produces `./dgxtrace` (plain C, no dependencies beyond libc/dl). Build and test 
 ```
 
 Ctrl+C (or SIGQUIT) quits. With no NVIDIA driver or no GPU, dgxtrace prints an error (or `No GPU to monitor.`) and exits, mirroring nvtop.
+
+### Dashboard view (`--dash`)
+
+```
+<hostname> | 53°C | 2398 MHz | ██████████████▁▁▁▁ 100 Gb
+util ▁▂▃▄▅▆▇██▇▆▅▄▃▂▁▁▂▃▄▅▆▇██▇▆▅▄▃▂▁▁▂▃▄▅▆▇██▇▆▅▄▃ 95%
+pwr  ▏▎▍▌▋▊▉██▉▊▋▌▍▎▏▎▍▌▋▊▉██▉▊▋▌▍▎▏▎▍▌▋▊▉██▉▊▋▌▍▎▏ 36W
+```
+
+- Header: `<hostname> | <temp>°C | <mhz> MHz | <memory-bar> <total> Gb`. The temperature is the GPU sensor (`NVML_TEMPERATURE_GPU`), the clock is nvtop's `gpu_clock_speed` (max of the SM and graphics clock domains), and the memory figures come from `nvmlDeviceGetMemoryInfo` (v2, falling back to v1). Total memory is rounded to the nearest GiB.
+- The memory bar is a two-state progress bar for how full the device memory is: filled `█` cells = `round(used/total × width)`, the rest `▁`. It is the flexible element — it takes exactly the remaining header width.
+- Chart lines: `util` (merged GPU utilization) and `pwr` (power draw in whole watts), each a full-width sparkline with its current value.
+
+### Vertical-bar ramp (`--bar`)
+
+Replaces the default lower-eighths ramp (`▁▂▃▄▅▆▇█`) with the left-eighths ramp (`▏▎▍▌▋▊▉█`) — the same 1/8-block family nvtop's graphical meters use for their partial fill. The 8-level mapping (nvtop's `data_level` math) is unchanged.
+
+### Color ramp (`--color`)
+
+Applies a cool-to-hot color ramp (pulled from fstop's `getHeatColor` buckets: blue → brightCyan → cyan → brightMagenta → magenta → red → brightRed over 0–14 / 15–29 / 30–43 / 44–57 / 58–71 / 72–85 / 86–100) to:
+
+- every sparkline character, where each character takes the color of its own historical value (the same quantized percentage that selects its glyph, so color and glyph always agree);
+- the header temperature, which changes color as it heats up;
+- the memory bar, where each filled cell takes the color of its fill position (the bar looks hotter as it fills; empty cells stay default-colored).
+
+ANSI SGR sequences are emitted only with `--color`; each line ends with a reset.
 
 ## Testing
 

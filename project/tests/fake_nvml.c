@@ -31,6 +31,14 @@ typedef enum {
 } nvmlTemperatureSensors_t;
 
 typedef struct {
+  unsigned int version;
+  unsigned long long total;
+  unsigned long long reserved;
+  unsigned long long free;
+  unsigned long long used;
+} nvmlMemory_v2_t;
+
+typedef struct {
   unsigned int pid;
   unsigned long long usedGpuMemory;
 } nvmlProcessInfo_v1_t;
@@ -56,6 +64,10 @@ static unsigned fake_temperature(unsigned tick) {
 
 static unsigned fake_sm_clock(unsigned tick) {
   return 1500u + (tick * 111u) % 1000u;
+}
+
+static unsigned fake_graphics_clock(unsigned tick) {
+  return 2000u + (tick * 7u) % 400u;
 }
 
 static unsigned fake_power_mw(unsigned tick) {
@@ -128,8 +140,10 @@ nvmlReturn_t nvmlDeviceGetTemperature(nvmlDevice_t device, nvmlTemperatureSensor
 
 nvmlReturn_t nvmlDeviceGetClockInfo(nvmlDevice_t device, nvmlClockType_t type, unsigned int *clock) {
   (void)device;
-  (void)type;
-  *clock = fake_sm_clock(fake_calls);
+  if (type == NVML_CLOCK_SM)
+    *clock = fake_sm_clock(fake_calls);
+  else
+    *clock = fake_graphics_clock(fake_calls);
   return NVML_SUCCESS;
 }
 
@@ -137,6 +151,15 @@ nvmlReturn_t nvmlDeviceGetMaxClockInfo(nvmlDevice_t device, nvmlClockType_t type
   (void)device;
   (void)type;
   *clock = 2600;
+  return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory) {
+  (void)device;
+  memory->total = 107374182400ULL;
+  memory->reserved = 0;
+  memory->free = 53687091200ULL;
+  memory->used = 53687091200ULL;
   return NVML_SUCCESS;
 }
 

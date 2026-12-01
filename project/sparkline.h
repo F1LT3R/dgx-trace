@@ -1,6 +1,7 @@
 #ifndef DGXTRACE_SPARKLINE_H__
 #define DGXTRACE_SPARKLINE_H__
 
+#include <stdbool.h>
 #include <stdint.h>
 
 enum sparkline_level {
@@ -25,10 +26,33 @@ static const unsigned char sparkline_ramp[8][3] = {
     {0xE2, 0x96, 0x88},
 };
 
+static const unsigned char sparkline_ramp_bar[8][3] = {
+    {0xE2, 0x96, 0x8F},
+    {0xE2, 0x96, 0x8E},
+    {0xE2, 0x96, 0x8D},
+    {0xE2, 0x96, 0x8C},
+    {0xE2, 0x96, 0x8B},
+    {0xE2, 0x96, 0x8A},
+    {0xE2, 0x96, 0x89},
+    {0xE2, 0x96, 0x88},
+};
+
 static inline const unsigned char *sparkline_glyph(unsigned level_index) {
   if (level_index > 7)
     level_index = 7;
   return sparkline_ramp[level_index];
+}
+
+static inline const unsigned char *sparkline_glyph_bar(unsigned level_index) {
+  if (level_index > 7)
+    level_index = 7;
+  return sparkline_ramp_bar[level_index];
+}
+
+static inline const unsigned char *sparkline_glyph_mode(bool bar_mode, unsigned level_index) {
+  if (bar_mode)
+    return sparkline_glyph_bar(level_index);
+  return sparkline_glyph(level_index);
 }
 
 #endif // DGXTRACE_SPARKLINE_H__

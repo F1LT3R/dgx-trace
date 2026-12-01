@@ -40,6 +40,20 @@ typedef enum {
 } nvmlTemperatureSensors_t;
 
 typedef struct {
+  unsigned long long total;
+  unsigned long long free;
+  unsigned long long used;
+} nvmlMemory_v1_t;
+
+typedef struct {
+  unsigned int version;
+  unsigned long long total;
+  unsigned long long reserved;
+  unsigned long long free;
+  unsigned long long used;
+} nvmlMemory_v2_t;
+
+typedef struct {
   unsigned int pid;
   unsigned long long usedGpuMemory;
 } nvmlProcessInfo_v1_t;
@@ -89,6 +103,10 @@ static nvmlReturn_t (*nvmlDeviceGetTemperature)(nvmlDevice_t device, nvmlTempera
 static nvmlReturn_t (*nvmlDeviceGetPowerUsage)(nvmlDevice_t device, unsigned int *power);
 
 static nvmlReturn_t (*nvmlDeviceGetEnforcedPowerLimit)(nvmlDevice_t device, unsigned int *limit);
+
+static nvmlReturn_t (*nvmlDeviceGetMemoryInfo)(nvmlDevice_t device, nvmlMemory_v1_t *memory);
+
+static nvmlReturn_t (*nvmlDeviceGetMemoryInfo_v2)(nvmlDevice_t device, nvmlMemory_v2_t *memory);
 
 static nvmlReturn_t (*nvmlDeviceGetProcessUtilization)(nvmlDevice_t device, nvmlProcessUtilizationSample_t *utilization,
                                                        unsigned int *processSamplesCount,
@@ -205,6 +223,11 @@ static bool nvidia_nvml_init_with_lib(const char *libname) {
   if (!nvmlDeviceGetEnforcedPowerLimit)
     goto init_error_clean_exit;
 
+  nvmlDeviceGetMemoryInfo_v2 = dlsym(libnvidia_ml_handle, "nvmlDeviceGetMemoryInfo_v2");
+  nvmlDeviceGetMemoryInfo = dlsym(libnvidia_ml_handle, "nvmlDeviceGetMemoryInfo");
+  if (!nvmlDeviceGetMemoryInfo_v2 && !nvmlDeviceGetMemoryInfo)
+    goto init_error_clean_exit;
+
   nvmlDeviceGetProcessUtilization = dlsym(libnvidia_ml_handle, "nvmlDeviceGetProcessUtilization");
 
   nvmlDeviceGetGraphicsRunningProcesses[1] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetGraphicsRunningProcesses");
@@ -303,11 +326,25 @@ bool nvidia_nvml_refresh_dynamic_info(struct gpuinfo_dynamic_info *dynamic_info)
 
   RESET_ALL(dynamic_info->valid);
 
+  bool graphics_clock_valid = false;
+  unsigned graphics_clock = 0;
   unsigned sm_clock;
+
+  last_nvml_return_status = nvmlDeviceGetClockInfo(gpu0_device, NVML_CLOCK_GRAPHICS, &graphics_clock);
+  graphics_clock_valid = last_nvml_return_status == NVML_SUCCESS;
+
   last_nvml_return_status = nvmlDeviceGetClockInfo(gpu0_device, NVML_CLOCK_SM, &sm_clock);
   if (last_nvml_return_status == NVML_SUCCESS) {
     SET_GPUINFO_DYNAMIC(dynamic_info, sm_clock, sm_clock);
   }
+
+  if (graphics_clock_valid && GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, sm_clock) &&
+      graphics_clock < sm_clock)
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_clock_speed, sm_clock);
+  else if (!graphics_clock_valid && GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, sm_clock))
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_clock_speed, sm_clock);
+  else if (graphics_clock_valid)
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_clock_speed, graphics_clock);
 
   unsigned sm_clock_max;
   last_nvml_return_status = nvmlDeviceGetMaxClockInfo(gpu0_device, NVML_CLOCK_SM, &sm_clock_max);
@@ -334,6 +371,26 @@ bool nvidia_nvml_refresh_dynamic_info(struct gpuinfo_dynamic_info *dynamic_info)
   last_nvml_return_status = nvmlDeviceGetEnforcedPowerLimit(gpu0_device, &dynamic_info->power_draw_max);
   if (last_nvml_return_status == NVML_SUCCESS) {
     SET_GPUINFO_DYNAMIC(dynamic_info, power_draw_max, dynamic_info->power_draw_max);
+  }
+
+  bool got_meminfo = false;
+  if (nvmlDeviceGetMemoryInfo_v2) {
+    nvmlMemory_v2_t memory_info;
+    memory_info.version = (unsigned int)sizeof(memory_info) | (2U << 24);
+    last_nvml_return_status = nvmlDeviceGetMemoryInfo_v2(gpu0_device, &memory_info);
+    if (last_nvml_return_status == NVML_SUCCESS && memory_info.total != 0) {
+      got_meminfo = true;
+      SET_GPUINFO_DYNAMIC(dynamic_info, total_memory, memory_info.total);
+      SET_GPUINFO_DYNAMIC(dynamic_info, used_memory, memory_info.used);
+    }
+  }
+  if (!got_meminfo && nvmlDeviceGetMemoryInfo) {
+    nvmlMemory_v1_t memory_info;
+    last_nvml_return_status = nvmlDeviceGetMemoryInfo(gpu0_device, &memory_info);
+    if (last_nvml_return_status == NVML_SUCCESS && memory_info.total != 0) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, total_memory, memory_info.total);
+      SET_GPUINFO_DYNAMIC(dynamic_info, used_memory, memory_info.used);
+    }
   }
 
   return true;

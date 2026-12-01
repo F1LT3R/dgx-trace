@@ -32,6 +32,9 @@ enum gpuinfo_dynamic_info_valid {
   gpuinfo_sm_clock_max_valid,
   gpuinfo_power_draw_valid,
   gpuinfo_power_draw_max_valid,
+  gpuinfo_gpu_clock_speed_valid,
+  gpuinfo_total_memory_valid,
+  gpuinfo_used_memory_valid,
   gpuinfo_dynamic_info_count,
 };
 
@@ -42,6 +45,9 @@ struct gpuinfo_dynamic_info {
   unsigned sm_clock_max;
   unsigned power_draw;
   unsigned power_draw_max;
+  unsigned gpu_clock_speed;
+  unsigned long long total_memory;
+  unsigned long long used_memory;
   unsigned char valid[(gpuinfo_dynamic_info_count + CHAR_BIT - 1) / CHAR_BIT];
 };
 
