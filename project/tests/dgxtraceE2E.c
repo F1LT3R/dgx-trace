@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "../sparkline.h"
+#include "../plot.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -40,7 +41,7 @@ static bool glyph_is_valid(const unsigned char *bytes) {
 }
 
 static const unsigned char *ramp_glyph(unsigned pct) {
-  return sparkline_glyph(pct);
+  return sparkline_glyph(plot_level_index(pct));
 }
 
 static unsigned fake_utilization(unsigned tick) {

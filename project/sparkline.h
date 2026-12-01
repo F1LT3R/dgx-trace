@@ -25,16 +25,10 @@ static const unsigned char sparkline_ramp[8][3] = {
     {0xE2, 0x96, 0x88},
 };
 
-static inline unsigned sparkline_util_ramp_index(unsigned util) {
-  if (util > 100)
-    util = 100;
-  if (util >= 100)
-    return sparkline_level_full;
-  return (util * 8) / 100;
-}
-
-static inline const unsigned char *sparkline_glyph(unsigned util) {
-  return sparkline_ramp[sparkline_util_ramp_index(util)];
+static inline const unsigned char *sparkline_glyph(unsigned level_index) {
+  if (level_index > 7)
+    level_index = 7;
+  return sparkline_ramp[level_index];
 }
 
 #endif // DGXTRACE_SPARKLINE_H__

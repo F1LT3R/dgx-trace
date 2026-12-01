@@ -1,6 +1,7 @@
 #include "interface_ring_buffer.h"
 #include "metrics.h"
 #include "nvidia_nvml.h"
+#include "plot.h"
 #include "sparkline.h"
 
 #include <getopt.h>
@@ -227,9 +228,12 @@ int main(int argc, char **argv) {
     fputs("\x1b[?25l\x1b[?7l", stdout);
 
   char *rows = malloc(3 * (size_t)width * (size_t)num_selected);
-  if (!rows) {
+  unsigned *samples = malloc((size_t)width * sizeof(*samples));
+  if (!rows || !samples) {
     perror("Cannot allocate memory: ");
     restore_terminal(is_tty, termios_saved, &saved_termios);
+    free(rows);
+    free(samples);
     interface_free_ring_buffer(&ring);
     nvidia_nvml_shutdown();
     return EXIT_FAILURE;
@@ -246,11 +250,13 @@ int main(int argc, char **argv) {
       if (new_width != width) {
         width = new_width;
         char *resized = realloc(rows, 3 * (size_t)width * (size_t)num_selected);
-        if (!resized) {
+        unsigned *resized_samples = realloc(samples, (size_t)width * sizeof(*samples));
+        if (!resized || !resized_samples) {
           signal_exit = 1;
           break;
         }
         rows = resized;
+        samples = resized_samples;
       }
     }
 
@@ -279,12 +285,9 @@ int main(int argc, char **argv) {
         for (unsigned c = 0; c < prelude_width - label_len; ++c) {
           line[line_bytes++] = ' ';
         }
-        unsigned stored = interface_ring_buffer_data_stored(&ring, 0, metric);
+        plot_populate_data(&ring, metric, spark_cols, samples);
         for (unsigned col = 0; col < spark_cols; ++col) {
-          unsigned age = spark_cols - 1 - col;
-          unsigned sample = stored > age ? interface_ring_buffer_get(&ring, 0, metric, stored - 1 - age)
-                                         : interface_ring_buffer_get(&ring, 0, metric, 0);
-          memcpy(line + line_bytes, sparkline_glyph(sample), 3);
+          memcpy(line + line_bytes, sparkline_glyph(plot_level_index(samples[col])), 3);
           line_bytes += 3;
         }
         line[line_bytes++] = ' ';
@@ -293,12 +296,9 @@ int main(int argc, char **argv) {
         memcpy(line + line_bytes, value, value_len);
         line_bytes += value_len;
       } else {
-        unsigned stored = interface_ring_buffer_data_stored(&ring, 0, metric);
+        plot_populate_data(&ring, metric, width, samples);
         for (unsigned col = 0; col < width; ++col) {
-          unsigned age = width - 1 - col;
-          unsigned sample = stored > age ? interface_ring_buffer_get(&ring, 0, metric, stored - 1 - age)
-                                         : interface_ring_buffer_get(&ring, 0, metric, 0);
-          memcpy(line + 3 * (size_t)col, sparkline_glyph(sample), 3);
+          memcpy(line + 3 * (size_t)col, sparkline_glyph(plot_level_index(samples[col])), 3);
         }
         line_bytes = 3 * (size_t)width;
       }
@@ -326,6 +326,7 @@ int main(int argc, char **argv) {
 
   restore_terminal(is_tty, termios_saved, &saved_termios);
   free(rows);
+  free(samples);
   interface_free_ring_buffer(&ring);
   nvidia_nvml_shutdown();
 

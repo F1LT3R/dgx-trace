@@ -41,18 +41,18 @@ dgxtrace power --labels  # labels + value for one metric
 ## Sparkline
 
 - One character column = one poll sample. Each line spans the **full character width** of the terminal; the newest sample is at the right edge and the history scrolls left, one column per poll. In label mode the sparkline fills the space between the label prelude and the value, so every line still ends exactly at the terminal edge.
-- The 8-character ramp is the eighths-block family (the same 1/8-block precision nvtop's graphical meters use internally):
+- The 8-character ramp is the eighths-block family (the same 1/8-block precision nvtop's graphical meters use internally). Level mapping is nvtop's own `data_level` math (pulled verbatim from `plot.c`) projected onto 8 levels — a value maps to the nearest of 8 levels (rounding, like nvtop's `round(data/increment)`), so the bands are ~12.5% wide with the midpoints at the boundaries:
 
-  | ramp position | glyph | scale |
+  | ramp position | glyph | utilization band |
   |---|---|---|
-  | 1 | `▁` | 0–12 % |
-  | 2 | `▂` | 13–24 % |
-  | 3 | `▃` | 25–37 % |
-  | 4 | `▄` | 38–49 % |
-  | 5 | `▅` | 50–62 % |
-  | 6 | `▆` | 63–74 % |
-  | 7 | `▇` | 75–87 % |
-  | 8 | `█` | 88–100 % |
+  | 1 | `▁` | 0–7 % |
+  | 2 | `▂` | 8–21 % |
+  | 3 | `▃` | 22–35 % |
+  | 4 | `▄` | 36–49 % |
+  | 5 | `▅` | 50–64 % |
+  | 6 | `▆` | 65–78 % |
+  | 7 | `▇` | 79–92 % |
+  | 8 | `█` | 93–100 % |
 
 - When the history is shorter than the line (start-up), the oldest available sample repeats across the remaining left columns, exactly like nvtop's plot renderer repeats its oldest sample beyond the stored history.
 - A failed NVML read stores a `0` sample for that metric (nvtop's `save_current_data_to_ring` semantics for an invalid field), so a transient hiccup shows as a dip, not a freeze. In label mode an invalid current value shows `--`.
@@ -69,6 +69,7 @@ dgxtrace is derived from [nvtop](https://github.com/Syllo/nvtop) (commit `a174eb
 | `include/nvtop/extract_gpuinfo_common.h` | `nvidia_nvml.h` | the `IS_VALID`/`SET_VALID`/`SET_VALUE` valid-bit macros and the `gpuinfo_dynamic_info` field-validity pattern (nvtop's field names: `gpu_util_rate`, `gpu_temp`, `power_draw`, `power_draw_max`), reduced to the fields dgxtrace traces |
 | `include/nvtop/interface_ring_buffer.h` + `src/interface_ring_buffer.c` | `interface_ring_buffer.h` / `interface_ring_buffer.c` | the sample-history ring buffer, pulled verbatim (`push`/`get`/`data_stored`/`empty`), one device × one slot per metric |
 | `src/interface.c` (`save_current_data_to_ring`) | `metrics.h` | the per-metric 0–100 plot scaling (temperature clamped at 100, clock as percent of max clock, power as percent of enforced limit or whole watts without a limit, invalid samples stored as 0) plus the value formatting |
+| `src/plot.c` + `src/interface.c` (`populate_plot_data_from_ring_buffer`) | `plot.c` / `plot.h` | the plot level math (`plot_clamp_percentage`, `data_level` — nearest-rounding of a percentage to a row) and the ring→plot copy (newest at the right edge; the oldest sample repeats across the remaining columns when the history is shorter than the axis — nvtop's braille-renderer behavior), projected onto the 8-level ramp |
 | `src/nvtop.c` | `dgxtrace.c` | the main loop and CLI: `setlocale(LC_CTYPE, "")` first, the `-d` delay option (tenths of a second, clamped to 100–99900 ms exactly like nvtop, default 1000 ms — nvtop's interactive default), `SIGINT`/`SIGQUIT` → quit, `SIGWINCH`/`SIGCONT` → re-measure the terminal, the sample → push-to-ring → draw tick order, the `nanosleep` per-tick sleep (nvtop's snapshot-loop sleep block), and the `"No GPU to monitor.\n"` no-device message |
 
 Two deliberate deviations from the pulled code, both fixes for latent bugs that nvtop never triggers because it never prints the affected strings:
@@ -77,6 +78,16 @@ Two deliberate deviations from the pulled code, both fixes for latent bugs that 
 2. `nvidia_nvml.c` stops trying the second library name when the first library loaded but `nvmlInit` refused (the driver is present and broken; the unversioned name resolves to the same driver). nvtop would try both and the second `dlopen` failure would overwrite the informative error string.
 
 Everything else — including the ring buffer's exact wrap semantics (it holds at most `buffer_size - 1` samples) — is nvtop's behavior as-is.
+
+## Data path — what one drawn column actually is
+
+Rendering is a 1:1 mapping. Each column is a pure function of its own sample: ring → `plot_populate_data` (nvtop's ring→plot copy, newest at the right edge, oldest sample repeated when history is shorter than the line) → `data_level`/`plot_level_index` (nvtop's `plot.c` level math, nearest-rounding) → ramp glyph. There is no interpolation between samples and no axis- or time-dependent adjustment anywhere in the graphing code — the stepping you see in nvtop is not drawn, it is sampled.
+
+The value that gets sampled is where nvtop and dgxtrace differ. In nvtop's main loop, between the NVML refresh and the ring push, `gpuinfo_fix_dynamic_info_from_process_info` rewrites `gpu_util_rate`: for NVIDIA (the backend never sets `gpu_util_rate_measured`) the stored/plotted value becomes `max(device NVML read, Σ per-process utilization)` clamped to 100, where the per-process figures come from `nvmlDeviceGetProcessUtilization` with its own timestamp-based sample window. Process-level utilization lingers while a process winds down (final kernels, teardown, sync) even after the device-level kernel-time fraction has already hit zero — so nvtop's plot steps down through intermediate levels over several ticks, while a device-read-only reader bottoms out in one tick.
+
+dgxtrace currently plots the device read only (plus nvtop's per-metric scaling from `save_current_data_to_ring` for the other metrics), which is why its wind-down is a hard cliff where nvtop shows a stair-step. Reproducing nvtop's step exactly would mean pulling the process side in too: Linux process enumeration (the `/proc` device-fd scan nvtop uses), the per-process NVML utilization query with its timestamp window, and the `max()` merge.
+
+One more variable outside both renderers: `nvmlDeviceGetUtilizationRates` returns the fraction of the period since *that client's* previous call — nvtop and dgxtrace running side by side keep independent sample windows, so even the same signal's transition can land one sample apart in the two histories.
 
 ## Building
 

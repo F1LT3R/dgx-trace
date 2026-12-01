@@ -1,5 +1,6 @@
 #include "../nvidia_nvml.c"
 #include "../metrics.h"
+#include "../plot.h"
 #include "../sparkline.h"
 #include "../interface_ring_buffer.h"
 
@@ -120,27 +121,50 @@ static bool test_metric_table(void) {
   return true;
 }
 
-static bool test_ramp_mapping(void) {
-  CHECK(sparkline_util_ramp_index(0) == 0);
-  CHECK(sparkline_util_ramp_index(12) == 0);
-  CHECK(sparkline_util_ramp_index(13) == 1);
-  CHECK(sparkline_util_ramp_index(24) == 1);
-  CHECK(sparkline_util_ramp_index(25) == 2);
-  CHECK(sparkline_util_ramp_index(37) == 2);
-  CHECK(sparkline_util_ramp_index(38) == 3);
-  CHECK(sparkline_util_ramp_index(49) == 3);
-  CHECK(sparkline_util_ramp_index(50) == 4);
-  CHECK(sparkline_util_ramp_index(62) == 4);
-  CHECK(sparkline_util_ramp_index(63) == 5);
-  CHECK(sparkline_util_ramp_index(74) == 5);
-  CHECK(sparkline_util_ramp_index(75) == 6);
-  CHECK(sparkline_util_ramp_index(87) == 6);
-  CHECK(sparkline_util_ramp_index(88) == 7);
-  CHECK(sparkline_util_ramp_index(99) == 7);
-  CHECK(sparkline_util_ramp_index(100) == 7);
-  CHECK(sparkline_util_ramp_index(150) == 7);
+static bool test_plot_level_index(void) {
+  CHECK(plot_level_index(0) == 0);
+  CHECK(plot_level_index(7) == 0);
+  CHECK(plot_level_index(8) == 1);
+  CHECK(plot_level_index(21) == 1);
+  CHECK(plot_level_index(22) == 2);
+  CHECK(plot_level_index(35) == 2);
+  CHECK(plot_level_index(36) == 3);
+  CHECK(plot_level_index(49) == 3);
+  CHECK(plot_level_index(50) == 4);
+  CHECK(plot_level_index(64) == 4);
+  CHECK(plot_level_index(65) == 5);
+  CHECK(plot_level_index(75) == 5);
+  CHECK(plot_level_index(92) == 6);
+  CHECK(plot_level_index(93) == 7);
+  CHECK(plot_level_index(100) == 7);
+  CHECK(plot_level_index(150) == 7);
   CHECK(memcmp(sparkline_ramp[0], (const unsigned char[]){0xE2, 0x96, 0x81}, 3) == 0);
   CHECK(memcmp(sparkline_ramp[7], (const unsigned char[]){0xE2, 0x96, 0x88}, 3) == 0);
+  return true;
+}
+
+static bool test_plot_populate_data(void) {
+  interface_ring_buffer ring;
+  interface_alloc_ring_buffer(1, 1, 8, &ring);
+  interface_ring_buffer_push(&ring, 0, 0, 10);
+  interface_ring_buffer_push(&ring, 0, 0, 20);
+  interface_ring_buffer_push(&ring, 0, 0, 30);
+  unsigned data[5];
+  plot_populate_data(&ring, 0, 5, data);
+  CHECK(data[0] == 10);
+  CHECK(data[1] == 10);
+  CHECK(data[2] == 10);
+  CHECK(data[3] == 20);
+  CHECK(data[4] == 30);
+  for (unsigned v = 4; v <= 10; ++v)
+    interface_ring_buffer_push(&ring, 0, 0, v);
+  plot_populate_data(&ring, 0, 5, data);
+  CHECK(data[0] == 6);
+  CHECK(data[1] == 7);
+  CHECK(data[2] == 8);
+  CHECK(data[3] == 9);
+  CHECK(data[4] == 10);
+  interface_free_ring_buffer(&ring);
   return true;
 }
 
@@ -305,8 +329,12 @@ int main(void) {
     printf("test_metric_table: ok\n");
   else
     ok = false;
-  if (test_ramp_mapping())
-    printf("test_ramp_mapping: ok\n");
+  if (test_plot_level_index())
+    printf("test_plot_level_index: ok\n");
+  else
+    ok = false;
+  if (test_plot_populate_data())
+    printf("test_plot_populate_data: ok\n");
   else
     ok = false;
   if (test_refresh_success())
