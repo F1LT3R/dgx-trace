@@ -60,6 +60,16 @@ static unsigned fake_power_mw(unsigned tick) {
   return 20000u + (tick * 1371u) % 30000u;
 }
 
+static unsigned fake_proc_utilization(unsigned tick) {
+  return (tick * 53u + 29u) % 101u;
+}
+
+static unsigned fake_merged_utilization(unsigned tick) {
+  unsigned device = fake_utilization(tick);
+  unsigned process = fake_proc_utilization(tick);
+  return device > process ? device : process;
+}
+
 struct line_split {
   unsigned offset[MAX_LINES];
   unsigned length[MAX_LINES];
@@ -168,7 +178,7 @@ static bool check_plain_line(const unsigned char *line, size_t len, unsigned met
   unsigned pct;
   switch (metric) {
   case 0:
-    pct = fake_utilization(frame);
+    pct = fake_merged_utilization(frame);
     break;
   case 1:
     pct = fake_temperature(frame);
@@ -176,11 +186,9 @@ static bool check_plain_line(const unsigned char *line, size_t len, unsigned met
   case 2:
     pct = fake_sm_clock(frame) * 100 / 2600;
     break;
-  case 3:
+  default:
     pct = fake_power_mw(frame) / 500;
     break;
-  default:
-    return false;
   }
   const unsigned char *newest = line + 3 * (size_t)(FRAME_COLS - 1);
   if (memcmp(newest, ramp_glyph(pct), 3) != 0) {
@@ -191,7 +199,7 @@ static bool check_plain_line(const unsigned char *line, size_t len, unsigned met
   unsigned oldest_pct;
   switch (metric) {
   case 0:
-    oldest_pct = fake_utilization(oldest_age);
+    oldest_pct = fake_merged_utilization(oldest_age);
     break;
   case 1:
     oldest_pct = fake_temperature(oldest_age);
@@ -264,8 +272,8 @@ static bool check_label_line(const unsigned char *line, size_t len, unsigned met
   char expected[16];
   unsigned pct;
   if (metric == 0) {
-    snprintf(expected, sizeof(expected), "%u%%", fake_utilization(frame));
-    pct = fake_utilization(frame);
+    snprintf(expected, sizeof(expected), "%u%%", fake_merged_utilization(frame));
+    pct = fake_merged_utilization(frame);
   } else {
     snprintf(expected, sizeof(expected), "%u°C", fake_temperature(frame));
     pct = fake_temperature(frame);

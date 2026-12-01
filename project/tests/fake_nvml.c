@@ -30,6 +30,20 @@ typedef enum {
   NVML_TEMPERATURE_GPU = 0,
 } nvmlTemperatureSensors_t;
 
+typedef struct {
+  unsigned int pid;
+  unsigned long long usedGpuMemory;
+} nvmlProcessInfo_v1_t;
+
+typedef struct {
+  unsigned int pid;
+  unsigned long long timeStamp;
+  unsigned int smUtil;
+  unsigned int memUtil;
+  unsigned int encUtil;
+  unsigned int decUtil;
+} nvmlProcessUtilizationSample_t;
+
 static unsigned fake_calls;
 
 static unsigned fake_utilization(unsigned tick) {
@@ -46,6 +60,10 @@ static unsigned fake_sm_clock(unsigned tick) {
 
 static unsigned fake_power_mw(unsigned tick) {
   return 20000u + (tick * 1371u) % 30000u;
+}
+
+static unsigned fake_proc_utilization(unsigned tick) {
+  return (tick * 53u + 29u) % 101u;
 }
 
 static int fake_count(void) {
@@ -132,5 +150,53 @@ nvmlReturn_t nvmlDeviceGetEnforcedPowerLimit(nvmlDevice_t device, unsigned int *
   (void)device;
   *limit = 50000;
   fake_calls++;
+  return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses(nvmlDevice_t device, unsigned *infoCount, void *processInfo) {
+  (void)device;
+  nvmlProcessInfo_v1_t *infos = (nvmlProcessInfo_v1_t *)processInfo;
+  if (!infos || *infoCount < 1) {
+    *infoCount = 1;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
+  }
+  infos[0].pid = 4242;
+  infos[0].usedGpuMemory = 0;
+  *infoCount = 1;
+  return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device, unsigned *infoCount, void *processInfo) {
+  (void)device;
+  nvmlProcessInfo_v1_t *infos = (nvmlProcessInfo_v1_t *)processInfo;
+  if (!infos || *infoCount < 1) {
+    *infoCount = 1;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
+  }
+  infos[0].pid = 4242;
+  infos[0].usedGpuMemory = 0;
+  *infoCount = 1;
+  return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlDeviceGetProcessUtilization(nvmlDevice_t device, nvmlProcessUtilizationSample_t *samples,
+                                             unsigned *count, unsigned long long lastSeenTimestamp) {
+  (void)device;
+  (void)lastSeenTimestamp;
+  if (!samples) {
+    *count = 1;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
+  }
+  if (*count < 1) {
+    *count = 1;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
+  }
+  samples[0].pid = 4242;
+  samples[0].timeStamp = (unsigned long long)fake_calls * 1000000000ULL;
+  samples[0].smUtil = fake_proc_utilization(fake_calls - 1);
+  samples[0].memUtil = 0;
+  samples[0].encUtil = 0;
+  samples[0].decUtil = 0;
+  *count = 1;
   return NVML_SUCCESS;
 }

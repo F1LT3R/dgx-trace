@@ -53,4 +53,6 @@ const char *nvidia_nvml_last_error_string(void);
 
 bool nvidia_nvml_refresh_dynamic_info(struct gpuinfo_dynamic_info *dynamic_info);
 
+void nvidia_nvml_process_merge(struct gpuinfo_dynamic_info *dynamic_info);
+
 #endif // DGXTRACE_NVIDIA_NVML_H__

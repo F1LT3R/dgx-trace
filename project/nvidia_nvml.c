@@ -39,6 +39,34 @@ typedef enum {
   NVML_TEMPERATURE_GPU = 0,
 } nvmlTemperatureSensors_t;
 
+typedef struct {
+  unsigned int pid;
+  unsigned long long usedGpuMemory;
+} nvmlProcessInfo_v1_t;
+
+typedef struct {
+  unsigned int pid;
+  unsigned long long usedGpuMemory;
+  unsigned int gpuInstanceId;
+  unsigned int computeInstanceId;
+} nvmlProcessInfo_v2_t;
+
+typedef struct {
+  unsigned int pid;
+  unsigned long long usedGpuMemory;
+  unsigned int gpuInstanceId;
+  unsigned int computeInstanceId;
+} nvmlProcessInfo_v3_t;
+
+typedef struct {
+  unsigned int pid;
+  unsigned long long timeStamp;
+  unsigned int smUtil;
+  unsigned int memUtil;
+  unsigned int encUtil;
+  unsigned int decUtil;
+} nvmlProcessUtilizationSample_t;
+
 static nvmlReturn_t (*nvmlInit)(void);
 
 static nvmlReturn_t (*nvmlShutdown)(void);
@@ -61,6 +89,47 @@ static nvmlReturn_t (*nvmlDeviceGetTemperature)(nvmlDevice_t device, nvmlTempera
 static nvmlReturn_t (*nvmlDeviceGetPowerUsage)(nvmlDevice_t device, unsigned int *power);
 
 static nvmlReturn_t (*nvmlDeviceGetEnforcedPowerLimit)(nvmlDevice_t device, unsigned int *limit);
+
+static nvmlReturn_t (*nvmlDeviceGetProcessUtilization)(nvmlDevice_t device, nvmlProcessUtilizationSample_t *utilization,
+                                                       unsigned int *processSamplesCount,
+                                                       unsigned long long lastSeenTimeStamp);
+
+static nvmlReturn_t (*nvmlDeviceGetGraphicsRunningProcesses[4])(nvmlDevice_t device, unsigned *infoCount,
+                                                                void *processInfo);
+
+static nvmlReturn_t (*nvmlDeviceGetComputeRunningProcesses[4])(nvmlDevice_t device, unsigned *infoCount,
+                                                               void *processInfo);
+
+static nvmlReturn_t (*nvmlDeviceGetMPSComputeRunningProcesses[4])(nvmlDevice_t device, unsigned *infoCount,
+                                                                  void *processInfo);
+
+#define COMMON_PROCESS_LINEAR_REALLOC_INC 16
+
+struct nvidia_process {
+  unsigned pid;
+  unsigned gpu_usage;
+  unsigned char valid[1];
+};
+
+enum nvidia_process_valid {
+  nvidia_process_gpu_usage_valid = 0,
+  nvidia_process_valid_count,
+};
+
+#define SET_PROCESS_GPU_USAGE(p, v)                                                                                     \
+  do {                                                                                                                   \
+    (p)->gpu_usage = (v);                                                                                                \
+    SET_VALID(nvidia_process_gpu_usage_valid, (p)->valid);                                                              \
+  } while (0)
+
+#define RESET_PROCESS_GPU_USAGE(p) RESET_VALID(nvidia_process_gpu_usage_valid, (p)->valid)
+
+#define PROCESS_GPU_USAGE_VALID(p) IS_VALID(nvidia_process_gpu_usage_valid, (p)->valid)
+
+static struct nvidia_process *processes;
+static unsigned processes_count = 0;
+static unsigned processes_array_size = 0;
+static unsigned long long last_utilization_timestamp = 0;
 
 static void *libnvidia_ml_handle;
 
@@ -136,6 +205,26 @@ static bool nvidia_nvml_init_with_lib(const char *libname) {
   if (!nvmlDeviceGetEnforcedPowerLimit)
     goto init_error_clean_exit;
 
+  nvmlDeviceGetProcessUtilization = dlsym(libnvidia_ml_handle, "nvmlDeviceGetProcessUtilization");
+
+  nvmlDeviceGetGraphicsRunningProcesses[1] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetGraphicsRunningProcesses");
+  nvmlDeviceGetGraphicsRunningProcesses[2] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetGraphicsRunningProcesses_v2");
+  nvmlDeviceGetGraphicsRunningProcesses[3] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetGraphicsRunningProcesses_v3");
+  if (!nvmlDeviceGetGraphicsRunningProcesses[3] && !nvmlDeviceGetGraphicsRunningProcesses[2] &&
+      !nvmlDeviceGetGraphicsRunningProcesses[1])
+    goto init_error_clean_exit;
+
+  nvmlDeviceGetComputeRunningProcesses[1] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetComputeRunningProcesses");
+  nvmlDeviceGetComputeRunningProcesses[2] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetComputeRunningProcesses_v2");
+  nvmlDeviceGetComputeRunningProcesses[3] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetComputeRunningProcesses_v3");
+  if (!nvmlDeviceGetComputeRunningProcesses[3] && !nvmlDeviceGetComputeRunningProcesses[2] &&
+      !nvmlDeviceGetComputeRunningProcesses[1])
+    goto init_error_clean_exit;
+
+  nvmlDeviceGetMPSComputeRunningProcesses[1] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetMPSComputeRunningProcesses");
+  nvmlDeviceGetMPSComputeRunningProcesses[2] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetMPSComputeRunningProcesses_v2");
+  nvmlDeviceGetMPSComputeRunningProcesses[3] = dlsym(libnvidia_ml_handle, "nvmlDeviceGetMPSComputeRunningProcesses_v3");
+
   last_nvml_return_status = nvmlInit();
   if (last_nvml_return_status != NVML_SUCCESS) {
     set_local_error(nvmlErrorString(last_nvml_return_status));
@@ -192,6 +281,11 @@ void nvidia_nvml_shutdown(void) {
   gpu0_device = NULL;
   last_nvml_return_status = NVML_SUCCESS;
   local_error_string = NULL;
+  free(processes);
+  processes = NULL;
+  processes_count = 0;
+  processes_array_size = 0;
+  last_utilization_timestamp = 0;
 }
 
 const char *nvidia_nvml_last_error_string(void) {
@@ -243,4 +337,222 @@ bool nvidia_nvml_refresh_dynamic_info(struct gpuinfo_dynamic_info *dynamic_info)
   }
 
   return true;
+}
+
+static void *nvidia_process_reallocarray(void *ptr, size_t nmemb, size_t size) {
+  if (size && nmemb > -1 / size)
+    return NULL;
+  return realloc(ptr, nmemb * size);
+}
+
+static void nvidia_process_get_running_processes(void) {
+  bool validProcessGathering = false;
+  for (unsigned version = 3; !validProcessGathering && version > 0; version--) {
+    size_t sizeof_nvmlProcessInfo;
+    switch (version) {
+    case 3:
+      sizeof_nvmlProcessInfo = sizeof(nvmlProcessInfo_v3_t);
+      break;
+    case 2:
+      sizeof_nvmlProcessInfo = sizeof(nvmlProcessInfo_v2_t);
+      break;
+    default:
+      sizeof_nvmlProcessInfo = sizeof(nvmlProcessInfo_v1_t);
+      break;
+    }
+
+    processes_count = 0;
+    static size_t array_size = 0;
+    static void *retrieved_infos = NULL;
+    unsigned graphical_count = 0, compute_count = 0, recovered_count;
+    bool process_query_failed = false;
+    if (nvmlDeviceGetGraphicsRunningProcesses[version]) {
+    retry_query_graphical:
+      recovered_count = (unsigned)array_size;
+      last_nvml_return_status = nvmlDeviceGetGraphicsRunningProcesses[version](gpu0_device, &recovered_count,
+                                                                              retrieved_infos);
+      if (last_nvml_return_status == NVML_ERROR_INSUFFICIENT_SIZE) {
+        array_size += COMMON_PROCESS_LINEAR_REALLOC_INC;
+        retrieved_infos = nvidia_process_reallocarray(retrieved_infos, array_size, sizeof_nvmlProcessInfo);
+        if (!retrieved_infos) {
+          perror("Could not re-allocate memory: ");
+          exit(EXIT_FAILURE);
+        }
+        goto retry_query_graphical;
+      }
+      if (last_nvml_return_status == NVML_SUCCESS) {
+        validProcessGathering = true;
+        graphical_count = recovered_count;
+      } else if (last_nvml_return_status != NVML_ERROR_NOT_SUPPORTED &&
+                 last_nvml_return_status != NVML_ERROR_FUNCTION_NOT_FOUND) {
+        process_query_failed = true;
+      }
+    }
+
+    if (nvmlDeviceGetComputeRunningProcesses[version]) {
+    retry_query_compute:
+      recovered_count = (unsigned)(array_size - graphical_count);
+      last_nvml_return_status = nvmlDeviceGetComputeRunningProcesses[version](
+          gpu0_device, &recovered_count, (char *)retrieved_infos + graphical_count * sizeof_nvmlProcessInfo);
+      if (last_nvml_return_status == NVML_ERROR_INSUFFICIENT_SIZE) {
+        array_size += COMMON_PROCESS_LINEAR_REALLOC_INC;
+        retrieved_infos = nvidia_process_reallocarray(retrieved_infos, array_size, sizeof_nvmlProcessInfo);
+        if (!retrieved_infos) {
+          perror("Could not re-allocate memory: ");
+          exit(EXIT_FAILURE);
+        }
+        goto retry_query_compute;
+      }
+      if (last_nvml_return_status == NVML_SUCCESS) {
+        validProcessGathering = true;
+        compute_count = recovered_count;
+      } else if (last_nvml_return_status != NVML_ERROR_NOT_SUPPORTED &&
+                 last_nvml_return_status != NVML_ERROR_FUNCTION_NOT_FOUND) {
+        process_query_failed = true;
+      }
+    }
+
+    if (nvmlDeviceGetMPSComputeRunningProcesses[version]) {
+    retry_query_compute_MPS:
+      recovered_count = (unsigned)(array_size - graphical_count - compute_count);
+      last_nvml_return_status = nvmlDeviceGetMPSComputeRunningProcesses[version](
+          gpu0_device, &recovered_count,
+          (char *)retrieved_infos + (graphical_count + compute_count) * sizeof_nvmlProcessInfo);
+      if (last_nvml_return_status == NVML_ERROR_INSUFFICIENT_SIZE) {
+        array_size += COMMON_PROCESS_LINEAR_REALLOC_INC;
+        retrieved_infos = nvidia_process_reallocarray(retrieved_infos, array_size, sizeof_nvmlProcessInfo);
+        if (!retrieved_infos) {
+          perror("Could not re-allocate memory: ");
+          exit(EXIT_FAILURE);
+        }
+        goto retry_query_compute_MPS;
+      }
+      if (last_nvml_return_status == NVML_SUCCESS) {
+        validProcessGathering = true;
+        compute_count += recovered_count;
+      } else if (last_nvml_return_status != NVML_ERROR_NOT_SUPPORTED &&
+                 last_nvml_return_status != NVML_ERROR_FUNCTION_NOT_FOUND) {
+        process_query_failed = true;
+      }
+    }
+
+    if (!validProcessGathering)
+      continue;
+
+    (void)process_query_failed;
+    processes_count = graphical_count + compute_count;
+    if (processes_count > processes_array_size) {
+      processes_array_size = processes_count + COMMON_PROCESS_LINEAR_REALLOC_INC;
+      struct nvidia_process *resized = realloc(processes, (size_t)processes_array_size * sizeof(*processes));
+      if (!resized) {
+        perror("Could not allocate memory: ");
+        exit(EXIT_FAILURE);
+      }
+      processes = resized;
+    }
+    memset(processes, 0, (size_t)processes_count * sizeof(*processes));
+    for (unsigned i = 0; i < processes_count; ++i) {
+      switch (version) {
+      case 2: {
+        nvmlProcessInfo_v2_t *pinfo = (nvmlProcessInfo_v2_t *)retrieved_infos;
+        processes[i].pid = pinfo[i].pid;
+      } break;
+      case 3: {
+        nvmlProcessInfo_v3_t *pinfo = (nvmlProcessInfo_v3_t *)retrieved_infos;
+        processes[i].pid = pinfo[i].pid;
+      } break;
+      default: {
+        nvmlProcessInfo_v1_t *pinfo = (nvmlProcessInfo_v1_t *)retrieved_infos;
+        processes[i].pid = pinfo[i].pid;
+      } break;
+      }
+    }
+  }
+
+  unsigned unique_count = 0;
+  for (unsigned i = 0; i < processes_count; ++i) {
+    struct nvidia_process *process = &processes[i];
+    unsigned match = 0;
+    while (match < unique_count && processes[match].pid != process->pid)
+      ++match;
+    if (match == unique_count) {
+      processes[unique_count++] = *process;
+    } else {
+      struct nvidia_process *existing = &processes[match];
+      if (PROCESS_GPU_USAGE_VALID(process) &&
+          (!PROCESS_GPU_USAGE_VALID(existing) || process->gpu_usage > existing->gpu_usage))
+        SET_PROCESS_GPU_USAGE(existing, process->gpu_usage);
+    }
+  }
+  processes_count = unique_count;
+}
+
+static void nvidia_process_get_process_utilization(void) {
+  if (processes_count && nvmlDeviceGetProcessUtilization) {
+    unsigned samples_count = 0;
+    nvmlReturn_t retval =
+        nvmlDeviceGetProcessUtilization(gpu0_device, NULL, &samples_count, last_utilization_timestamp);
+    if (retval != NVML_ERROR_INSUFFICIENT_SIZE && retval != NVML_ERROR_NOT_FOUND)
+      return;
+    if (retval == NVML_ERROR_INSUFFICIENT_SIZE && samples_count > 0) {
+      nvmlProcessUtilizationSample_t *samples = malloc(samples_count * sizeof(*samples));
+      retval = nvmlDeviceGetProcessUtilization(gpu0_device, samples, &samples_count, last_utilization_timestamp);
+      if (retval == NVML_ERROR_NOT_FOUND) {
+        samples_count = 0;
+      } else if (retval != NVML_SUCCESS) {
+        free(samples);
+        return;
+      }
+      unsigned long long newest_timestamp_candidate = last_utilization_timestamp;
+      for (unsigned i = 0; i < samples_count; ++i) {
+        bool process_matched = false;
+        for (unsigned j = 0; !process_matched && j < processes_count; ++j) {
+          if (processes[j].pid == samples[i].pid && samples[i].smUtil <= 100 && samples[i].encUtil <= 100 &&
+              samples[i].decUtil <= 100 && samples[i].timeStamp > last_utilization_timestamp) {
+            if (samples[i].timeStamp > newest_timestamp_candidate)
+              newest_timestamp_candidate = samples[i].timeStamp;
+            SET_PROCESS_GPU_USAGE(&processes[j], samples[i].smUtil);
+            process_matched = true;
+          }
+        }
+      }
+      last_utilization_timestamp = newest_timestamp_candidate;
+      free(samples);
+    }
+  }
+  for (unsigned j = 0; j < processes_count; ++j) {
+    if (!PROCESS_GPU_USAGE_VALID(&processes[j]))
+      SET_PROCESS_GPU_USAGE(&processes[j], 0);
+  }
+}
+
+void nvidia_nvml_process_merge(struct gpuinfo_dynamic_info *dynamic_info) {
+
+  bool validReportedGpuRate = GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, gpu_util_rate);
+  unsigned reportedGpuRate = dynamic_info->gpu_util_rate;
+  RESET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate);
+
+  processes_count = 0;
+  nvidia_process_get_running_processes();
+  nvidia_process_get_process_utilization();
+
+  for (unsigned j = 0; j < processes_count; ++j) {
+    if (PROCESS_GPU_USAGE_VALID(&processes[j])) {
+      if (GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, gpu_util_rate)) {
+        unsigned sum = dynamic_info->gpu_util_rate + processes[j].gpu_usage;
+        SET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate, sum > 100 ? 100u : sum);
+      } else {
+        SET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate,
+                            processes[j].gpu_usage > 100 ? 100u : processes[j].gpu_usage);
+      }
+    }
+  }
+
+  if (!GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, gpu_util_rate) && validReportedGpuRate) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate, reportedGpuRate);
+  } else if (GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, gpu_util_rate) && validReportedGpuRate) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate,
+                        (dynamic_info->gpu_util_rate > reportedGpuRate ? dynamic_info->gpu_util_rate
+                                                                        : reportedGpuRate));
+  }
 }

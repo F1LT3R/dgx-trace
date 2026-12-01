@@ -261,6 +261,7 @@ int main(int argc, char **argv) {
     }
 
     nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+    nvidia_nvml_process_merge(&dynamic_info);
 
     for (unsigned m = 0; m < metric_count; ++m)
       interface_ring_buffer_push(&ring, 0, m, dgxtrace_metric_percentage(&dynamic_info, m));

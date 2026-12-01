@@ -69,6 +69,63 @@ static nvmlReturn_t fake_power_limit(nvmlDevice_t device, unsigned int *limit) {
   return fake_power_max_status;
 }
 
+static unsigned fake_running_pids[4];
+static unsigned fake_running_count;
+static unsigned fake_proc_pid;
+static unsigned fake_proc_sm;
+static unsigned long long fake_proc_ts;
+static unsigned fake_proc_samples;
+
+static nvmlReturn_t fake_graphics_processes(nvmlDevice_t device, unsigned *count, void *infos) {
+  (void)device;
+  nvmlProcessInfo_v1_t *p = (nvmlProcessInfo_v1_t *)infos;
+  if (!p || *count < fake_running_count) {
+    *count = fake_running_count;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
+  }
+  for (unsigned i = 0; i < fake_running_count; ++i) {
+    p[i].pid = fake_running_pids[i];
+    p[i].usedGpuMemory = 0;
+  }
+  *count = fake_running_count;
+  return NVML_SUCCESS;
+}
+
+static nvmlReturn_t fake_compute_processes(nvmlDevice_t device, unsigned *count, void *infos) {
+  (void)device;
+  nvmlProcessInfo_v1_t *p = (nvmlProcessInfo_v1_t *)infos;
+  if (!p || *count < fake_running_count) {
+    *count = fake_running_count;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
+  }
+  for (unsigned i = 0; i < fake_running_count; ++i) {
+    p[i].pid = fake_running_pids[i];
+    p[i].usedGpuMemory = 0;
+  }
+  *count = fake_running_count;
+  return NVML_SUCCESS;
+}
+
+static nvmlReturn_t fake_process_utilization(nvmlDevice_t device, nvmlProcessUtilizationSample_t *samples,
+                                             unsigned *count, unsigned long long lastSeen) {
+  (void)device;
+  (void)lastSeen;
+  if (!samples || *count < fake_proc_samples) {
+    *count = fake_proc_samples;
+    return fake_proc_samples ? NVML_ERROR_INSUFFICIENT_SIZE : NVML_ERROR_NOT_FOUND;
+  }
+  if (!fake_proc_samples)
+    return NVML_ERROR_NOT_FOUND;
+  samples[0].pid = fake_proc_pid;
+  samples[0].timeStamp = fake_proc_ts;
+  samples[0].smUtil = fake_proc_sm;
+  samples[0].memUtil = 0;
+  samples[0].encUtil = 0;
+  samples[0].decUtil = 0;
+  *count = fake_proc_samples;
+  return NVML_SUCCESS;
+}
+
 static const char *fake_error_string(nvmlReturn_t result) {
   (void)result;
   return "Fake error";
@@ -97,6 +154,22 @@ static void reset_backend_state(void) {
   fake_sm_max = 2600;
   fake_power_mw = 38000;
   fake_power_max_mw = 200000;
+  for (unsigned v = 1; v <= 3; ++v) {
+    nvmlDeviceGetGraphicsRunningProcesses[v] = NULL;
+    nvmlDeviceGetComputeRunningProcesses[v] = NULL;
+    nvmlDeviceGetMPSComputeRunningProcesses[v] = NULL;
+  }
+  nvmlDeviceGetProcessUtilization = NULL;
+  last_utilization_timestamp = 0;
+  fake_running_count = 0;
+  fake_proc_samples = 0;
+  fake_proc_ts = 0;
+}
+
+static void inject_process_fakes(void) {
+  nvmlDeviceGetGraphicsRunningProcesses[1] = fake_graphics_processes;
+  nvmlDeviceGetComputeRunningProcesses[1] = fake_compute_processes;
+  nvmlDeviceGetProcessUtilization = fake_process_utilization;
 }
 
 static void inject_fakes(void) {
@@ -294,6 +367,67 @@ static bool test_last_error_string(void) {
   return true;
 }
 
+static bool test_process_merge(void) {
+  struct gpuinfo_dynamic_info dynamic_info;
+
+  reset_backend_state();
+  inject_fakes();
+  inject_process_fakes();
+
+  fake_util_gpu = 0;
+  fake_running_pids[0] = 4242;
+  fake_running_count = 1;
+  fake_proc_pid = 4242;
+  fake_proc_sm = 75;
+  fake_proc_ts = 1000;
+  fake_proc_samples = 1;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  nvidia_nvml_process_merge(&dynamic_info);
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&dynamic_info, gpu_util_rate));
+  CHECK(dynamic_info.gpu_util_rate == 75);
+
+  last_utilization_timestamp = 0;
+  fake_util_gpu = 90;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  nvidia_nvml_process_merge(&dynamic_info);
+  CHECK(dynamic_info.gpu_util_rate == 90);
+
+  last_utilization_timestamp = 0;
+  fake_util_status = NVML_ERROR_NOT_SUPPORTED;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  nvidia_nvml_process_merge(&dynamic_info);
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&dynamic_info, gpu_util_rate));
+  CHECK(dynamic_info.gpu_util_rate == 75);
+
+  last_utilization_timestamp = 0;
+  fake_util_status = NVML_SUCCESS;
+  fake_util_gpu = 30;
+  fake_running_count = 0;
+  fake_proc_samples = 0;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  nvidia_nvml_process_merge(&dynamic_info);
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&dynamic_info, gpu_util_rate));
+  CHECK(dynamic_info.gpu_util_rate == 30);
+
+  last_utilization_timestamp = 0;
+  fake_running_count = 1;
+  fake_proc_samples = 1;
+  fake_proc_ts = 0;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  nvidia_nvml_process_merge(&dynamic_info);
+  CHECK(dynamic_info.gpu_util_rate == 30);
+
+  last_utilization_timestamp = 0;
+  fake_util_gpu = 0;
+  fake_proc_ts = 1000;
+  fake_running_pids[1] = 4242;
+  fake_running_count = 2;
+  nvidia_nvml_refresh_dynamic_info(&dynamic_info);
+  nvidia_nvml_process_merge(&dynamic_info);
+  CHECK(dynamic_info.gpu_util_rate == 75);
+  return true;
+}
+
 static bool test_ring_wrap_around(void) {
   interface_ring_buffer ring;
   interface_alloc_ring_buffer(1, 1, 4, &ring);
@@ -359,6 +493,10 @@ int main(void) {
     ok = false;
   if (test_last_error_string())
     printf("test_last_error_string: ok\n");
+  else
+    ok = false;
+  if (test_process_merge())
+    printf("test_process_merge: ok\n");
   else
     ok = false;
   if (test_ring_wrap_around())
