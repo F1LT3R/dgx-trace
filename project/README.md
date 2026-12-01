@@ -121,8 +121,9 @@ util ▁▂▃▄▅▆▇██▇▆▅▄▃▂▁▁▂▃▄▅▆▇██
 pwr  ▏▎▍▌▋▊▉██▉▊▋▌▍▎▏▎▍▌▋▊▉██▉▊▋▌▍▎▏▎▍▌▋▊▉██▉▊▋▌▍▎▏ 36W
 ```
 
-- Header: `<hostname> | <temp>°C | <mhz> MHz | <memory-bar> <total> Gb`. The temperature is the GPU sensor (`NVML_TEMPERATURE_GPU`), the clock is nvtop's `gpu_clock_speed` (max of the SM and graphics clock domains), and the memory figures come from `nvmlDeviceGetMemoryInfo` (v2, falling back to v1). Total memory is rounded to the nearest GiB.
-- The memory bar is a two-state progress bar for how full the device memory is: filled `█` cells = `round(used/total × width)`, the rest `▁`. It is the flexible element — it takes exactly the remaining header width.
+- Header: `<hostname> | <temp>°C | <mhz> MHz | <memory-bar> <mem> Gb`. The temperature is the GPU sensor (`NVML_TEMPERATURE_GPU`), the clock is nvtop's `gpu_clock_speed` (max of the SM and graphics clock domains). The memory figures use nvtop's source selection: the NVML framebuffer counters (`nvmlDeviceGetMemoryInfo`, v2 with v1 fallback) on dedicated GPUs, and on shared-memory SoCs (GB10/DGX Spark, where NVML reports NOT_SUPPORTED or zero total) the system RAM from `/proc/meminfo` (`MemTotal`/`MemAvailable`, `used = total - available`) — the same source nvtop's `MEM[...]` meter uses on the Spark.
+- `<mem>` is the **used** memory rounded to the nearest GiB (the filled side of nvtop's `used/total`).
+- The memory bar is a two-state progress bar for how full the memory is: filled `█` cells = `round(used/total × width)`, the rest `▁`. It is the flexible element — it takes exactly the remaining header width.
 - Chart lines: `util` (merged GPU utilization) and `pwr` (power draw in whole watts), each a full-width sparkline with its current value.
 
 ### Vertical-bar ramp (`--bar`)

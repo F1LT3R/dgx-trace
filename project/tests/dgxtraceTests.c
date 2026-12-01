@@ -502,6 +502,57 @@ static bool test_gpu_clock_speed(void) {
   return true;
 }
 
+static bool test_meminfo_parse(void) {
+  unsigned long long total = 0, free_bytes = 0;
+  const char *meminfo = "MemTotal:       125829120 kB\n"
+                        "MemFree:         10000000 kB\n"
+                        "MemAvailable:     19327354 kB\n"
+                        "Buffers:           10000 kB\n";
+  CHECK(nvidia_nvml_parse_meminfo(meminfo, &total, &free_bytes));
+  CHECK(total == 125829120ULL * 1024);
+  CHECK(free_bytes == 19327354ULL * 1024);
+
+  CHECK(!nvidia_nvml_parse_meminfo("MemTotal: 125829120 kB\n", &total, &free_bytes));
+  CHECK(!nvidia_nvml_parse_meminfo("MemAvailable: 19327354 kB\n", &total, &free_bytes));
+  CHECK(!nvidia_nvml_parse_meminfo("MemTotal: 0 kB\nMemAvailable: 100 kB\n", &total, &free_bytes));
+
+  unsigned long long clamped_total = 0, clamped_free = 0;
+  CHECK(nvidia_nvml_parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 900000 kB\n", &clamped_total,
+                                  &clamped_free));
+  CHECK(clamped_total == 1000ULL * 1024);
+  CHECK(clamped_free == 1000ULL * 1024);
+  return true;
+}
+
+static bool test_memory_display(void) {
+  struct gpuinfo_dynamic_info info;
+  memset(&info, 0, sizeof(info));
+
+  struct nvidia_memory_display display = nvidia_nvml_memory_display(&info);
+  CHECK(!display.valid);
+
+  SET_GPUINFO_DYNAMIC(&info, system_total_memory, 128ULL * 1024 * 1024 * 1024);
+  SET_GPUINFO_DYNAMIC(&info, system_free_memory, 20ULL * 1024 * 1024 * 1024);
+  display = nvidia_nvml_memory_display(&info);
+  CHECK(display.valid);
+  CHECK(display.total == 128ULL * 1024 * 1024 * 1024);
+  CHECK(display.used == 108ULL * 1024 * 1024 * 1024);
+
+  SET_GPUINFO_DYNAMIC(&info, total_memory, 100ULL * 1024 * 1024 * 1024);
+  SET_GPUINFO_DYNAMIC(&info, used_memory, 50ULL * 1024 * 1024 * 1024);
+  display = nvidia_nvml_memory_display(&info);
+  CHECK(display.valid);
+  CHECK(display.total == 100ULL * 1024 * 1024 * 1024);
+  CHECK(display.used == 50ULL * 1024 * 1024 * 1024);
+
+  memset(&info, 0, sizeof(info));
+  SET_GPUINFO_DYNAMIC(&info, system_free_memory, 20ULL);
+  SET_GPUINFO_DYNAMIC(&info, system_total_memory, 10ULL);
+  display = nvidia_nvml_memory_display(&info);
+  CHECK(!display.valid);
+  return true;
+}
+
 static bool test_ring_wrap_around(void) {
   interface_ring_buffer ring;
   interface_alloc_ring_buffer(1, 1, 4, &ring);
@@ -587,6 +638,14 @@ int main(void) {
     ok = false;
   if (test_gpu_clock_speed())
     printf("test_gpu_clock_speed: ok\n");
+  else
+    ok = false;
+  if (test_meminfo_parse())
+    printf("test_meminfo_parse: ok\n");
+  else
+    ok = false;
+  if (test_memory_display())
+    printf("test_memory_display: ok\n");
   else
     ok = false;
   if (test_ring_wrap_around())

@@ -35,6 +35,8 @@ enum gpuinfo_dynamic_info_valid {
   gpuinfo_gpu_clock_speed_valid,
   gpuinfo_total_memory_valid,
   gpuinfo_used_memory_valid,
+  gpuinfo_system_total_memory_valid,
+  gpuinfo_system_free_memory_valid,
   gpuinfo_dynamic_info_count,
 };
 
@@ -48,7 +50,15 @@ struct gpuinfo_dynamic_info {
   unsigned gpu_clock_speed;
   unsigned long long total_memory;
   unsigned long long used_memory;
+  unsigned long long system_total_memory;
+  unsigned long long system_free_memory;
   unsigned char valid[(gpuinfo_dynamic_info_count + CHAR_BIT - 1) / CHAR_BIT];
+};
+
+struct nvidia_memory_display {
+  bool valid;
+  unsigned long long total;
+  unsigned long long used;
 };
 
 bool nvidia_nvml_init(unsigned *device_count);
@@ -60,5 +70,11 @@ const char *nvidia_nvml_last_error_string(void);
 bool nvidia_nvml_refresh_dynamic_info(struct gpuinfo_dynamic_info *dynamic_info);
 
 void nvidia_nvml_process_merge(struct gpuinfo_dynamic_info *dynamic_info);
+
+struct nvidia_memory_display nvidia_nvml_memory_display(const struct gpuinfo_dynamic_info *info);
+
+bool nvidia_nvml_parse_meminfo(const char *content,
+                               unsigned long long *total_bytes,
+                               unsigned long long *free_bytes);
 
 #endif // DGXTRACE_NVIDIA_NVML_H__

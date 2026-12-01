@@ -150,15 +150,18 @@ static size_t write_dash_header(char *line, size_t pos, unsigned width, const ch
     snprintf(clock, sizeof(clock), "%u MHz", info->gpu_clock_speed);
   else
     snprintf(clock, sizeof(clock), "--");
-  if (GPUINFO_DYNAMIC_FIELD_VALID(info, total_memory) && info->total_memory > 0)
-    snprintf(mem, sizeof(mem), "%llu Gb", (unsigned long long)dash_gib_round(info->total_memory));
+  struct nvidia_memory_display mem_display = nvidia_nvml_memory_display(info);
+  if (mem_display.valid)
+    snprintf(mem, sizeof(mem), "%llu Gb", (unsigned long long)dash_gib_round(mem_display.used));
   else
     snprintf(mem, sizeof(mem), "--");
 
   size_t fixed = dgxtrace_utf8_column_count(hostname) + 3 + dgxtrace_utf8_column_count(temp) +
                  3 + dgxtrace_utf8_column_count(clock) + 3 + 1 + dgxtrace_utf8_column_count(mem);
   unsigned bar_width = width > fixed ? (unsigned)(width - fixed) : 1;
-  unsigned filled = dash_mem_bar_fill(info->total_memory, info->used_memory, bar_width);
+  unsigned filled = mem_display.valid
+                        ? dash_mem_bar_fill(mem_display.total, mem_display.used, bar_width)
+                        : 0;
 
   append_colored_text(line, &pos, hostname, false, cur_color, 0);
   append_text(line, &pos, " | ");

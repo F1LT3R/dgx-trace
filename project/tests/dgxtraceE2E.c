@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -397,7 +398,7 @@ static bool test_dash_frames(const char *dgxtrace_bin, const char *fake_lib_dir)
       snprintf(temp, sizeof(temp), "%u\xC2\xB0" "C", fake_temperature(frame));
       unsigned clock_value = fake_graphics_clock(frame) > fake_sm_clock(frame) ? fake_graphics_clock(frame) : fake_sm_clock(frame);
       snprintf(clock, sizeof(clock), "%u MHz", clock_value);
-      snprintf(mem, sizeof(mem), "%llu Gb", (unsigned long long)dash_gib_round(107374182400ULL));
+      snprintf(mem, sizeof(mem), "%llu Gb", (unsigned long long)dash_gib_round(53687091200ULL));
       size_t fixed = strlen(hostname) + 3 + strlen(temp) + 3 + strlen(clock) + 3 + 1 + strlen(mem);
       if (len < fixed + 3 || (len - fixed) % 3 != 0) {
         fprintf(stderr, "dash header frame %u: bad length %zu (fixed %zu)\n", frame, len, fixed);
@@ -492,6 +493,95 @@ static bool test_dash_frames(const char *dgxtrace_bin, const char *fake_lib_dir)
       if (memcmp(newest, ramp_glyph(pct), 3) != 0) {
         fprintf(stderr, "dash line %u frame %u: newest glyph mismatch (pct %u)\n", row, frame, pct);
         return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool test_dash_shared_memory(const char *dgxtrace_bin, const char *fake_lib_dir) {
+  int out_pipe;
+  int err_pipe;
+  const char *const extra_env[] = {"FAKE_NVML_MEM_UNSUPPORTED=1", NULL};
+  const char *argv[] = {"--dash", "-d", "5", NULL, NULL, NULL, NULL};
+  pid_t child = spawn_dgxtrace(dgxtrace_bin, fake_lib_dir, NULL, extra_env, argv, &out_pipe,
+                               &err_pipe);
+  unsigned char buf[65536];
+  size_t total = read_until(out_pipe, buf, sizeof(buf), now_ms() + 5000, 0, 1300);
+  kill(child, SIGINT);
+  int status = 0;
+  waitpid(child, &status, 0);
+  close(out_pipe);
+  close(err_pipe);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "shared-memory dash run: dgxtrace did not exit 0 on SIGINT (status %d)\n",
+            status);
+    return false;
+  }
+  struct line_split split;
+  split_lines(buf, total, &split);
+  if (split.count < 6) {
+    fprintf(stderr, "shared-memory dash run: too few lines: %u\n", split.count);
+    return false;
+  }
+  char hostname[256];
+  if (gethostname(hostname, sizeof(hostname)) != 0)
+    snprintf(hostname, sizeof(hostname), "unknown");
+  struct stat meminfo_stat;
+  bool have_proc_meminfo = stat("/proc/meminfo", &meminfo_stat) == 0;
+  for (unsigned l = 0; l < split.count; l += 3) {
+    const unsigned char *line = buf + split.offset[l];
+    size_t len = split.length[l];
+    size_t pos = 0;
+    if (memcmp(line + pos, hostname, strlen(hostname)) != 0) {
+      fprintf(stderr, "shared-memory dash: bad hostname\n");
+      return false;
+    }
+    pos += strlen(hostname);
+    const unsigned char *q = line + pos;
+    for (int sep = 0; sep < 3; ++sep) {
+      q = memmem(q, len - (size_t)(q - line), " | ", 3);
+      if (!q) {
+        fprintf(stderr, "shared-memory dash: missing sep %d\n", sep + 1);
+        return false;
+      }
+      q += 3;
+    }
+    pos = (size_t)(q - line);
+    if (len < pos + 6) {
+      fprintf(stderr, "shared-memory dash: header too short\n");
+      return false;
+    }
+    if (have_proc_meminfo) {
+      if (len < pos + 3 + 5 || memcmp(line + len - 3, " Gb", 3) != 0) {
+        fprintf(stderr, "shared-memory dash: header should end with ' Gb'\n");
+        return false;
+      }
+      size_t bar_end = len - 4;
+      if ((bar_end - pos) % 3 != 0) {
+        fprintf(stderr, "shared-memory dash: bad bar length\n");
+        return false;
+      }
+      for (size_t b = pos; b < bar_end; b += 3) {
+        if (memcmp(line + b, dash_bar_filled, 3) != 0 && memcmp(line + b, dash_bar_empty, 3) != 0) {
+          fprintf(stderr, "shared-memory dash: bad bar cell\n");
+          return false;
+        }
+      }
+    } else {
+      if (len < pos + 6 || (len - pos - 3) % 3 != 0) {
+        fprintf(stderr, "shared-memory dash: header should end with ' --'\n");
+        return false;
+      }
+      if (memcmp(line + len - 3, " --", 3) != 0) {
+        fprintf(stderr, "shared-memory dash: expected ' --' tail\n");
+        return false;
+      }
+      for (size_t b = pos; b < len - 3; b += 3) {
+        if (memcmp(line + b, dash_bar_empty, 3) != 0) {
+          fprintf(stderr, "shared-memory dash: bar should be entirely empty\n");
+          return false;
+        }
       }
     }
   }
@@ -630,6 +720,10 @@ int main(int argc, char **argv) {
     ok = false;
   if (test_dash_frames(dgxtrace_bin, fake_lib_dir))
     printf("test_dash_frames: ok\n");
+  else
+    ok = false;
+  if (test_dash_shared_memory(dgxtrace_bin, fake_lib_dir))
+    printf("test_dash_shared_memory: ok\n");
   else
     ok = false;
   if (test_no_gpu(dgxtrace_bin, fake_lib_dir))

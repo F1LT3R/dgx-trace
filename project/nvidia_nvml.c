@@ -148,6 +148,7 @@ static struct nvidia_process *processes;
 static unsigned processes_count = 0;
 static unsigned processes_array_size = 0;
 static unsigned long long last_utilization_timestamp = 0;
+static bool device_memory_shared_with_host = false;
 
 static void *libnvidia_ml_handle;
 
@@ -291,6 +292,23 @@ bool nvidia_nvml_init(unsigned *device_count) {
   if (last_nvml_return_status != NVML_SUCCESS)
     return false;
 
+  device_memory_shared_with_host = false;
+  bool memory_info_probed = false;
+  if (nvmlDeviceGetMemoryInfo_v2) {
+    nvmlMemory_v2_t memory_info;
+    memory_info.version = (unsigned int)sizeof(memory_info) | (2U << 24);
+    nvmlReturn_t ret = nvmlDeviceGetMemoryInfo_v2(gpu0_device, &memory_info);
+    memory_info_probed = ret == NVML_SUCCESS || ret == NVML_ERROR_NOT_SUPPORTED;
+    device_memory_shared_with_host =
+        ret == NVML_ERROR_NOT_SUPPORTED || (ret == NVML_SUCCESS && memory_info.total == 0);
+  }
+  if (!memory_info_probed && nvmlDeviceGetMemoryInfo) {
+    nvmlMemory_v1_t memory_info;
+    nvmlReturn_t ret = nvmlDeviceGetMemoryInfo(gpu0_device, &memory_info);
+    device_memory_shared_with_host =
+        ret == NVML_ERROR_NOT_SUPPORTED || (ret == NVML_SUCCESS && memory_info.total == 0);
+  }
+
   return true;
 }
 
@@ -304,6 +322,7 @@ void nvidia_nvml_shutdown(void) {
   gpu0_device = NULL;
   last_nvml_return_status = NVML_SUCCESS;
   local_error_string = NULL;
+  device_memory_shared_with_host = false;
   free(processes);
   processes = NULL;
   processes_count = 0;
@@ -374,6 +393,24 @@ bool nvidia_nvml_refresh_dynamic_info(struct gpuinfo_dynamic_info *dynamic_info)
   }
 
   bool got_meminfo = false;
+  if (device_memory_shared_with_host) {
+    RESET_GPUINFO_DYNAMIC(dynamic_info, system_total_memory);
+    RESET_GPUINFO_DYNAMIC(dynamic_info, system_free_memory);
+    unsigned long long total_bytes = 0, free_bytes = 0;
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (fp) {
+      char content[8192] = {0};
+      fread(content, 1, sizeof(content) - 1, fp);
+      bool read_failed = ferror(fp);
+      fclose(fp);
+      if (!read_failed && nvidia_nvml_parse_meminfo(content, &total_bytes, &free_bytes)) {
+        SET_GPUINFO_DYNAMIC(dynamic_info, system_total_memory, total_bytes);
+        SET_GPUINFO_DYNAMIC(dynamic_info, system_free_memory, free_bytes);
+      }
+    }
+    return true;
+  }
+
   if (nvmlDeviceGetMemoryInfo_v2) {
     nvmlMemory_v2_t memory_info;
     memory_info.version = (unsigned int)sizeof(memory_info) | (2U << 24);
@@ -612,4 +649,55 @@ void nvidia_nvml_process_merge(struct gpuinfo_dynamic_info *dynamic_info) {
                         (dynamic_info->gpu_util_rate > reportedGpuRate ? dynamic_info->gpu_util_rate
                                                                         : reportedGpuRate));
   }
+}
+
+bool nvidia_nvml_parse_meminfo(const char *content,
+                               unsigned long long *total_bytes,
+                               unsigned long long *free_bytes) {
+  unsigned long long mem_total_kb = 0, mem_available_kb = 0;
+  bool have_total = false, have_available = false;
+  const char *p = content;
+  while (*p) {
+    char line[256];
+    size_t line_len = 0;
+    for (; line_len + 1 < sizeof(line) && p[line_len] != '\n'; ++line_len)
+      line[line_len] = p[line_len];
+    line[line_len] = '\0';
+    if (sscanf(line, "MemTotal: %llu kB", &mem_total_kb) == 1)
+      have_total = true;
+    if (sscanf(line, "MemAvailable: %llu kB", &mem_available_kb) == 1)
+      have_available = true;
+    if (have_total && have_available)
+      break;
+    p += line_len + 1;
+  }
+  if (!have_total || !have_available || mem_total_kb == 0 || mem_total_kb > ULLONG_MAX / 1024 ||
+      mem_available_kb > ULLONG_MAX / 1024)
+    return false;
+
+  unsigned long long total = mem_total_kb * 1024;
+  unsigned long long available = mem_available_kb * 1024;
+  if (available > total)
+    available = total;
+  *total_bytes = total;
+  *free_bytes = available;
+  return true;
+}
+
+struct nvidia_memory_display nvidia_nvml_memory_display(const struct gpuinfo_dynamic_info *info) {
+  struct nvidia_memory_display display = {false, 0, 0};
+  if (GPUINFO_DYNAMIC_FIELD_VALID(info, total_memory) && GPUINFO_DYNAMIC_FIELD_VALID(info, used_memory)) {
+    display.valid = true;
+    display.total = info->total_memory;
+    display.used = info->used_memory;
+    return display;
+  }
+  if (GPUINFO_DYNAMIC_FIELD_VALID(info, system_total_memory) &&
+      GPUINFO_DYNAMIC_FIELD_VALID(info, system_free_memory) &&
+      info->system_free_memory <= info->system_total_memory) {
+    display.valid = true;
+    display.total = info->system_total_memory;
+    display.used = info->system_total_memory - info->system_free_memory;
+  }
+  return display;
 }

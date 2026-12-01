@@ -156,6 +156,9 @@ nvmlReturn_t nvmlDeviceGetMaxClockInfo(nvmlDevice_t device, nvmlClockType_t type
 
 nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory) {
   (void)device;
+  const char *fail = getenv("FAKE_NVML_MEM_UNSUPPORTED");
+  if (fail && atoi(fail))
+    return NVML_ERROR_NOT_SUPPORTED;
   memory->total = 107374182400ULL;
   memory->reserved = 0;
   memory->free = 53687091200ULL;
