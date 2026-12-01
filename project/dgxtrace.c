@@ -126,8 +126,10 @@ static size_t write_sparkline(char *line, size_t pos, const unsigned *samples, u
                               bool bar_mode, bool color, int *cur_color) {
   for (unsigned col = 0; col < count; ++col) {
     unsigned pct = samples[col];
-    const unsigned char *glyph = sparkline_glyph_mode(bar_mode, plot_level_index(pct));
-    append_glyph(line, &pos, glyph, color, cur_color, pct);
+    unsigned level = plot_level_index(pct);
+    unsigned heat_pct = level * 100 / 7;
+    const unsigned char *glyph = sparkline_glyph_mode(bar_mode, level);
+    append_glyph(line, &pos, glyph, color, cur_color, heat_pct);
   }
   return pos;
 }
@@ -190,6 +192,10 @@ static size_t write_chart_line(char *line, size_t pos, const char *label, unsign
   for (size_t c = label_len; c < prelude_width; ++c)
     line[pos++] = ' ';
   pos = write_sparkline(line, pos, samples, spark_cols, bar_mode, color, cur_color);
+  if (color && *cur_color != -1) {
+    append_text(line, &pos, heat_color_reset);
+    *cur_color = -1;
+  }
   for (unsigned g = 0; g < gap_cols; ++g)
     line[pos++] = ' ';
   append_text(line, &pos, value);
